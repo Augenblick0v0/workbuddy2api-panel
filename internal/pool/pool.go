@@ -60,9 +60,9 @@ type Pool struct {
 	// 加权路由的闲置补偿调优（SetWeights 注入；默认值见 defaultIdle*）。
 	idleWeightPerHour float64
 	idleWeightMax     float64
-	// preferExpiring 最早到期优先路由开关（默认 true）。开启且快过期窗口内存在有效
-	// 批次时，选号在成本层内先按最早到期排序；关闭后只使用普通加权路由。
+	// preferExpiring 为窗口内加权，strictExpiry 为同优先级按最早到期筛选，互斥。
 	preferExpiring bool
+	strictExpiry   bool
 	// maxInFlight 单账号最大在途请求数；0 = 不限（租约关闭）。
 	maxInFlight int
 	// maxInFlightGlobal global 域单账号在途上限分档（WAF 403 修复 P1-1：global 域
@@ -207,9 +207,15 @@ func (p *Pool) SetWeights(idlePerHour, idleMax float64) {
 
 // SetPreferExpiring 注入最早到期优先路由开关（main 从 config 解析后调用）。
 func (p *Pool) SetPreferExpiring(enabled bool) {
+	p.SetExpiryStrategy("", enabled)
+}
+
+// SetExpiryStrategy atomically switches modes. Only weighted uses virtual slots.
+func (p *Pool) SetExpiryStrategy(mode string, legacy bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.preferExpiring = enabled
+	p.preferExpiring = mode == "weighted" || (mode == "" && legacy)
+	p.strictExpiry = mode == "strict"
 }
 
 // SetDegrade 注入连败降权参数（main 从 config 解析后调用，issue #114）。

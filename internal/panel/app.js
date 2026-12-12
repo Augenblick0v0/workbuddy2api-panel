@@ -373,9 +373,65 @@ setTimeout(() => {
   go(hash in TITLES ? hash : 'accounts');
 }, 0);
 
+/* ── 账号列表：最早到期批次 + 排序模式 ─────────────────────────────── */
+/* credits_earliest_expiry / credits_earliest_remaining 是后端按批次聚合出的
+   「最早到期的那批还剩多少」。已过期或剩余为空的批次不算有效信息（选号时它已经
+   没得烧），展示与「预计顺序」排序共用本判定——否则会出现"显示了却没参与排序"
+   或反之的错位。 */
+function accEarliestExpiry(acc, now) {
+  if (!acc) return null;
+  const remaining = Number(acc.credits_earliest_remaining);
+  if (!Number.isFinite(remaining) || remaining <= 0) return null;
+  const ms = parseAPITime(acc.credits_earliest_expiry);
+  if (!ms || ms <= Number(now == null ? Date.now() : now)) return null;
+  return { ms, remaining };
+}
+
+function accEarliestText(exp) {
+  // 单元格里只放「月-日 时:分 + 剩余」，完整时间在 title 里，避免把积分列撑爆。
+  return '最早到期 ' + fmtLocalDateTime(exp.ms).slice(5) + ' · 剩 ' + exp.remaining;
+}
+
+/* 预计顺序 = 调度实际会先选谁：人工优先级降序，同优先级按最早到期升序（快过期先
+   烧）；没有有效最早到期的账号没有到期紧迫感，排在同优先级末尾；最后用 uid 兜底，
+   保证同一份数据多次渲染的顺序稳定可复现。不改动入参。 */
+function accSortList(list, mode) {
+  const out = [...(list || [])];
+  if (mode !== 'eta') return out;
+  const now = Date.now();
+  const expOf = a => accEarliestExpiry(a, now);
+  out.sort((a, b) => {
+    const pa = Number((a && a.priority) || 0), pb = Number((b && b.priority) || 0);
+    if (pa !== pb) return pb - pa;
+    const ea = expOf(a), eb = expOf(b);
+    if (ea && eb) { if (ea.ms !== eb.ms) return ea.ms - eb.ms; }
+    else if (ea) return -1;
+    else if (eb) return 1;
+    return String((a && a.uid) || '').localeCompare(String((b && b.uid) || ''));
+  });
+  return out;
+}
+
+/* 账号列表排序规则（选择持久化在 localStorage，跨会话记住；默认保持后端顺序）。 */
+const LS_ACC_SORT = 'accSortMode';
+let accSortMode = localStorage.getItem(LS_ACC_SORT) || 'default';
+if ($('accSort')) {
+  $('accSort').value = accSortMode;
+  if ($('accSort').value !== accSortMode) {          // localStorage 里存了废弃值：回落默认
+    accSortMode = 'default';
+    localStorage.setItem(LS_ACC_SORT, accSortMode);   // 不用 removeItem：harness 桩无此方法
+  }
+  $('accSort').onchange = () => {
+    accSortMode = $('accSort').value;
+    localStorage.setItem(LS_ACC_SORT, accSortMode);
+    if (overviewData) renderAccounts(overviewData.accounts || []);
+  };
+}
+
 /* ── 账号池 ───────────────────────────────────────────────────────── */
 function renderAccounts(list) {
   const tb = $('accBody');
+  list = accSortList(list, accSortMode);   // 顺序只由视图决定；后端返回顺序仍可回溯
   if (!list.length) {
     tb.innerHTML = '<tr><td colspan="9"><div class="empty"><div class="big">账号池是空的</div>点击右上角「添加账号」，用浏览器登录一个 WorkBuddy 账号</div></td></tr>';
     return;
@@ -428,11 +484,14 @@ function renderAccounts(list) {
     const latency = formatLatency(tu.last_latency_ms);
     const rate = formatRate(tu.last_tokens_per_second);
     const usageTitle = '最近一次：' + req + ' 次 / ' + totalTok + ' / 延迟 ' + latency + ' / ' + rate;
+    const exp = accEarliestExpiry(s, Date.now());
     return '<tr class="' + cls + '" title="uid: ' + esc(s.uid) + '">' +
       '<td class="mark" aria-hidden="true"><i></i></td>' +
       '<td class="who"><div class="nm">' + (s.nickname ? esc(s.nickname) : '<span style="color:var(--ink-3)">未命名</span>') + (s.realm === 'global' ? ' <span class="realm-tag">国际版</span>' : '') + (s.enterprise ? ' <span class="realm-tag">企业版</span>' : '') + '</div><div class="id">' + esc(short) + '</div>' + accountRouteHTML(s.uid) + '</td>' +
       '<td>' + tag + note + rateLimits + '</td>' +
-      '<td class="cred" title="' + esc(credTip) + '"><div class="n">' + cred + '</div><div class="bar"><i style="width:' + pct + '%"></i></div></td>' +
+      '<td class="cred" title="' + esc(credTip) + '"><div class="n">' + cred + '</div><div class="bar"><i style="width:' + pct + '%"></i></div>' +
+        (exp ? '<div class="exp" title="' + esc('最早到期批次 ' + fmtLocalDateTime(exp.ms) + '，该批剩余 ' + exp.remaining + ' 积分；已过期或剩余为空的批次不显示') + '">' + esc(accEarliestText(exp)) + '</div>' : '') +
+      '</td>' +
       '<td class="num">' + (s.success_count || 0) + ' <span style="color:var(--ink-3)">/</span> <span style="color:var(--bad)">' + (s.err_total || 0) + '</span></td>' +
       '<td class="num">' + (s.in_flight || 0) + '</td>' +
       '<td class="num usage-cell" title="' + esc(usageTitle) + '"><span class="usage-line" aria-label="' + esc(usageTitle) + '">' +
@@ -1001,7 +1060,7 @@ const CFG_MAP = {
   degrade_cooldown_max: ['pool', 'degrade_cooldown_max'],
   cost_explore_interval: ['pool', 'cost_explore_interval'],
   credit_floor: ['pool', 'credit_floor'],
-  prefer_expiring: ['pool', 'prefer_expiring'], expiring_soon: ['pool', 'expiring_soon'],
+  expiry_strategy: ['pool', 'expiry_strategy'], expiring_soon: ['pool', 'expiring_soon'],
   model_busy_max_retries: ['server', 'model_busy_max_retries'],
   soft_rate: ['cooldown', 'soft_rate'], soft_rate_max: ['cooldown', 'soft_rate_max'],
   breaker_cooldown: ['pool', 'breaker_cooldown'], breaker_cooldown_max: ['pool', 'breaker_cooldown_max'],
@@ -1027,6 +1086,37 @@ const CFG_MAP = {
  */
 const CLEARABLE_CFG = new Set(['user_agent', 'prompt_file']);
 
+/* 快过期路由策略（v1.15.5）：pool.expiry_strategy = off / weighted / strict。
+ *
+ * 旧配置只有布尔 pool.prefer_expiring。新键缺省或为空串时按旧布尔映射出下拉应
+ * 显示的档位：缺省 true → weighted（窗口内加权 ×3，正是旧开关打开时的行为），
+ * false → off。strict 是新增档位（忽略窗口、人工优先级之后按最早到期先消耗），
+ * 旧布尔表达不了它，所以回退永远不会落到 strict。
+ *
+ * 保存时反过来把策略同步回旧布尔（weighted/strict = true、off = false）：后端、
+ * 旧版面板与其他读 prefer_expiring 的消费者不会因为多了一个新键就读到互相矛盾
+ * 的配置。 */
+const EXPIRY_STRATEGIES = ['off', 'weighted', 'strict'];
+function expiryStrategyOf(raw) {
+  const v = String(raw == null ? '' : raw).trim().toLowerCase();
+  return EXPIRY_STRATEGIES.includes(v) ? v : '';
+}
+function expiryStrategyFromPool(pool) {
+  const p = pool || {};
+  return expiryStrategyOf(p.expiry_strategy) || (p.prefer_expiring === false ? 'off' : 'weighted');
+}
+/* 窗口提示随策略改写：strict / off 下 expiring_soon 不生效，就地说明，避免运维以为
+   填了窗口就能影响当前策略。 */
+function applyExpiryStrategyHint(strategy) {
+  const soon = $('expSoonHint');
+  if (!soon) return;
+  soon.textContent = strategy === 'strict'
+    ? '当前策略 strict：本窗口不生效——严格模式忽略窗口，人工优先级之后按最早到期选号'
+    : strategy === 'off'
+      ? '当前策略 off：本窗口不生效——关闭时不按到期加权；填 0 或留空都可以'
+      : '仅 weighted 生效：窗口内有快过期批次的账号选号权重 ×3（不排序、与金额无关）；0 关闭';
+}
+
 function dig(obj, path) { return path.reduce((o, k) => (o == null ? undefined : o[k]), obj); }
 function put(obj, path, val) {
   let o = obj;
@@ -1050,6 +1140,14 @@ async function loadConfig() {
       else el.value = v == null ? (name === 'model_busy_max_retries' ? 5 : '') : v;
     }
     markDurationFields(); // 回填后重置校验态（清掉残留红框；现值来自后端必然合法）
+    // 策略下拉必须回填出「实际生效」的档位：后端可能还没有 pool.expiry_strategy
+    // （旧配置/旧版本），此时按旧布尔映射，别让下拉空白看起来像"没配置"。
+    const stratEl = f.elements.expiry_strategy;
+    if (stratEl) {
+      const strategy = expiryStrategyFromPool(cfgLoaded && cfgLoaded.pool);
+      stratEl.value = strategy;
+      applyExpiryStrategyHint(strategy);
+    }
     $('cfgNote').textContent = '';
   } catch (e) { toast('读取配置失败：' + e.message, 'err'); }
 }
@@ -1121,6 +1219,17 @@ function collectConfig() {
     }
     if (v !== undefined) put(out, path, v);
   }
+  // 策略下拉永远有值：显式下发 pool.expiry_strategy，并把旧布尔同步成「是否按到期
+  // 优先」（strict/weighted = true、off = false）。表单没有该控件时（区域切片/旧
+  // 页面）一个 pool 键都不发，保持「没改就不动」的既有语义。
+  const stratEl = f.elements.expiry_strategy;
+  if (stratEl) {
+    const strategy = expiryStrategyOf(stratEl.value);
+    if (strategy) {
+      put(out, ['pool', 'expiry_strategy'], strategy);
+      put(out, ['pool', 'prefer_expiring'], strategy !== 'off');
+    }
+  }
   return out;
 }
 /* Go 时长字段即时校验：空 = 沿用现值（collectConfig 跳过发送）；非空必须是
@@ -1149,6 +1258,12 @@ function markDurationFields() {
 $('cfgForm').addEventListener('input', ev => {
   if (DURATION_FIELDS.includes(ev.target.name)) markDurationFields();
 });
+// 策略一改就改写窗口提示（不必等保存）：strict / off 下窗口不生效，提示必须当场
+// 跟上，否则容易被当成"改完策略窗口还在起作用"。
+if ($('cfgForm').elements && $('cfgForm').elements.expiry_strategy) {
+  $('cfgForm').elements.expiry_strategy.addEventListener('change',
+    ev => applyExpiryStrategyHint(expiryStrategyOf(ev.target.value)));
+}
 $('btnEye').onclick = () => {
   const el = $('cfgKey');
   const show = el.type === 'password';

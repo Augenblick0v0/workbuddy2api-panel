@@ -7,16 +7,12 @@ import (
 	"log"
 	"strings"
 	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/credits"
 )
 
 func (p *Pool) SetCredits(uid string, credits, total int64) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
-		e.credits = credits
-		e.creditsTotal = total
-		p.dirty.Store(true)
-	}
+	p.SetCreditsDetailed(uid, credits, total, 0, time.Time{}, 0)
 }
 
 // SetNickname 更新账号昵称并回写 auths 凭证文件（issue #94：上游改名后同步）。
@@ -67,47 +63,36 @@ func (p *Pool) NoteCheckinDone(uid string) {
 // 到期批次。earliestAt 为零或不在未来时清空最早批次；expiring/earliestRemaining
 // 均钳到 [0, credits]，避免上游脏数据污染选号。
 func (p *Pool) SetCreditsDetailed(uid string, credits, total, expiring int64, earliestAt time.Time, earliestRemaining int64) {
+	p.ApplyCreditBatches(uid, credits, total, expiring, singleBatch(earliestAt, earliestRemaining), false)
+}
+
+// ApplyCreditBatches replaces all estimates atomically. Manual balance queries
+// do not revive accounts. Check-in and scheduled refresh retain that behavior.
+func (p *Pool) ApplyCreditBatches(uid string, balance, total, expiring int64, batches []credits.Batch, revive bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
-		if credits < 0 {
-			credits = 0
+	if e := p.byUID[uid]; e != nil {
+		balance = max(balance, 0)
+		if revive && balance > 0 && !e.disabled {
+			p.reviveCoolingLocked(e, balance, total)
 		}
-		if expiring < 0 {
-			expiring = 0
-		}
-		if expiring > credits {
-			expiring = credits
-		}
-		now := time.Now()
-		if earliestRemaining < 0 {
-			earliestRemaining = 0
-		}
-		if earliestRemaining > credits {
-			earliestRemaining = credits
-		}
-		if earliestAt.IsZero() || !earliestAt.After(now) || earliestRemaining == 0 {
-			earliestAt = time.Time{}
-			earliestRemaining = 0
-		}
-		e.credits = credits
-		e.creditsTotal = total
-		e.creditsExpiring = expiring
-		e.creditsEarliestExpiry = earliestAt
-		e.creditsEarliestRemaining = earliestRemaining
+		e.credits, e.creditsTotal = balance, total
+		e.creditsExpiring = min(max(expiring, 0), balance)
+		e.batches = credits.Normalize(batches, balance, time.Now())
+		e.spentMicros = 0
 		p.dirty.Store(true)
 	}
 }
 
-// ClearExpiringSnapshots 清空所有账号的快过期/最早到期缓存。配置窗口改变时调用，
-// 避免在新快照写入前继续使用旧窗口得到的路由数据；下一次签到或余额刷新会重建。
+// ClearExpiringSnapshots invalidates the window sum. Strict routing is window-independent.
 func (p *Pool) ClearExpiringSnapshots() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, e := range p.byUID {
 		e.creditsExpiring = 0
-		e.creditsEarliestExpiry = time.Time{}
-		e.creditsEarliestRemaining = 0
+		if !p.strictExpiry {
+			e.batches = nil
+		}
 	}
 	p.dirty.Store(true)
 }

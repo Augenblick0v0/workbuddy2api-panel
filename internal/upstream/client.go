@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/credits"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/egress"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 )
@@ -2221,10 +2222,24 @@ func (c *Client) enterpriseResource(a *auth.Auth, soon time.Duration) (remain, t
 // earliestAt 是最早的可用到期时刻，earliestRemaining 是同一时刻所有正余额包的剩余量之和。
 // 已过期、剩余为 0、缺少或无法解析到期时间的包都不会成为最早批次；无有效批次时返回零值。
 func (c *Client) UserResourceDetailedWithExpiry(a *auth.Auth, soon time.Duration) (remain, total, expiring int64, earliestAt time.Time, earliestRemaining int64, err error) {
+	remain, total, expiring, b, err := c.UserResourceBatches(a, soon)
+	if len(b) > 0 {
+		earliestAt, earliestRemaining = b[0].At, b[0].Remaining
+	}
+	return remain, total, expiring, earliestAt, earliestRemaining, err
+}
+
+// UserResourceBatches returns the available dated balances from the same
+// billing response as the aggregate. No billing calls occur during selection.
+func (c *Client) UserResourceBatches(a *auth.Auth, soon time.Duration) (remain, total, expiring int64, batches []credits.Batch, err error) {
 	// 企业版额度不在「个人资源包」体系内：get-user-resource* 对 enterpriseId 非空账号
 	// 恒返回空 Accounts（实测 code 0 且 Accounts null），故分流到企业口径端点。
 	if a.IsEnterprise() {
-		return c.enterpriseResource(a, soon)
+		r, t, x, at, n, err := c.enterpriseResource(a, soon)
+		if n > 0 && at.After(time.Now()) {
+			batches = []credits.Batch{{At: at, Remaining: n}}
+		}
+		return r, t, x, batches, err
 	}
 	now := time.Now()
 	body := map[string]any{
@@ -2244,12 +2259,15 @@ func (c *Client) UserResourceDetailedWithExpiry(a *auth.Auth, soon time.Duration
 		return e
 	})
 	if err != nil {
-		return 0, 0, 0, time.Time{}, 0, err
+		return 0, 0, 0, nil, err
 	}
 	var resp struct {
 		Response struct {
 			Data struct {
 				Accounts []struct {
+					DeductionEndTime    int64
+					ExpiredTime         string
+					PackageEndTime      string
 					PackageName         string `json:"PackageName"`
 					CycleEndTime        string `json:"CycleEndTime"` // "2006-01-02 15:04:05"，缺省/空 = 无到期
 					CapacitySize        int64  `json:"CapacitySize"`
@@ -2263,7 +2281,7 @@ func (c *Client) UserResourceDetailedWithExpiry(a *auth.Auth, soon time.Duration
 		} `json:"Response"`
 	}
 	if err := json.Unmarshal(data, &resp); err != nil {
-		return 0, 0, 0, time.Time{}, 0, fmt.Errorf("resource parse: %w", err)
+		return 0, 0, 0, nil, fmt.Errorf("resource parse: %w", err)
 	}
 	for _, acct := range resp.Response.Data.Accounts {
 		r, _, size := packageRemainUsed(respAccount{
@@ -2286,21 +2304,24 @@ func (c *Client) UserResourceDetailedWithExpiry(a *auth.Auth, soon time.Duration
 			continue
 		}
 		end, ok := parsePackageEndTime(acct.CycleEndTime)
+		// Match CreditPackages: deduction deadline beats the cycle boundary.
+		if acct.DeductionEndTime > 0 {
+			end, ok = time.UnixMilli(acct.DeductionEndTime), true
+		} else if acct.ExpiredTime != "" {
+			end, ok = parsePackageEndTime(acct.ExpiredTime)
+		} else if acct.PackageEndTime != "" {
+			end, ok = parsePackageEndTime(acct.PackageEndTime)
+		}
 		if !ok || !end.After(now) {
 			continue
 		}
-		if earliestAt.IsZero() || end.Before(earliestAt) {
-			earliestAt = end
-			earliestRemaining = r
-		} else if end.Equal(earliestAt) {
-			earliestRemaining += r
-		}
+		batches = append(batches, credits.Batch{At: end, Remaining: r})
 		// 分桶：仅 soon>0 且确实在窗口内 → expiring。
 		if soon > 0 && !end.After(now.Add(soon)) {
 			expiring += r
 		}
 	}
-	return remain, total, expiring, earliestAt, earliestRemaining, nil
+	return remain, total, expiring, credits.Normalize(batches, remain, now), nil
 }
 
 // respAccount 供 packageRemainUsed 解析的套餐字段（CreditPackages 的逐包结构同构）。

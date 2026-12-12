@@ -85,20 +85,7 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 		// （熔断/冷却共用 expiry 口径，取较早截止者）。禁用的账号永不参与兜底。
 		return p.pickEarliestExpiryLocked(tried, now, realm, reqModel)
 	}
-	// 优先级只作用于可用候选；同级继续使用原有成本分层和加权策略。
-	bestPriority := cands[0].priority
-	for _, e := range cands[1:] {
-		if e.priority > bestPriority {
-			bestPriority = e.priority
-		}
-	}
-	preferred := cands[:0]
-	for _, e := range cands {
-		if e.priority == bestPriority {
-			preferred = append(preferred, e)
-		}
-	}
-	cands = preferred
+	cands = prefer(cands[:0], cands, func(e *entry) *entry { return e }, p.strictExpiry, now)
 	// top5 短名单按权重降序截断（而非 credits 单纯降序）：否则闲置补偿根本进不了
 	// 短名单决策，低 credits 但久置的账号会永远排不进 top5。
 	// maxCredits 统一用**全集口径**（tier 过滤前的全部 healthy 候选）：截断排序与
@@ -448,10 +435,7 @@ func (p *Pool) weightOf(e *entry, maxCredits int64, now time.Time) float64 {
 
 // expiringNow 报告账号是否存在当前仍有效的快过期积分批次。
 func expiringNow(e *entry, now time.Time) bool {
-	return e.creditsExpiring > 0 &&
-		e.creditsEarliestRemaining > 0 &&
-		!e.creditsEarliestExpiry.IsZero() &&
-		e.creditsEarliestExpiry.After(now)
+	return e.creditsExpiring > 0 && e.nextBatch(now).Remaining > 0
 }
 
 // routingWeightOf 在普通账号权重上叠加快过期虚拟实例数量。prefer_expiring=false

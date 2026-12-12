@@ -235,7 +235,8 @@ type Config struct {
 		// 存在有效批次时，该账号选号权重 ×3（虚拟实例，见 pool 路由加权）；
 		// 不按到期时间排序、与批次金额无关（issue #101 对齐实现口径）。
 		// 关闭后完全不使用到期信息选号。
-		PreferExpiring bool `json:"prefer_expiring"`
+		PreferExpiring bool   `json:"prefer_expiring"`
+		ExpiryStrategy string `json:"expiry_strategy,omitempty"`
 		// ExpiringSoon 快过期积分窗口（如 "168h"=7天）：签到/余额刷新时，到期时间在
 		// 此窗口内的批次令账号命中上述 ×3 加权；窗口开大 → 命中账号变多、
 		// 偏好被稀释。空/0 = 禁用该加权门槛。
@@ -506,6 +507,11 @@ func applyEnv(c *Config) {
 }
 
 func (c *Config) normalize() error {
+	switch c.Pool.ExpiryStrategy {
+	case "", "strict", "weighted", "off":
+	default:
+		return fmt.Errorf("pool.expiry_strategy: expected strict, weighted or off")
+	}
 	if c.Server.ModelBusyMaxRetries < 0 || c.Server.ModelBusyMaxRetries > 100 {
 		return fmt.Errorf("server.model_busy_max_retries: 必须是0–100的整数")
 	}

@@ -492,13 +492,12 @@ func (s *Scheduler) RunCheckinNow() {
 			}
 		}
 		// 分桶查余额：配置窗口内的积分单独标记，同时记录最早未来到期批次。
-		remain, total, expiring, earliestAt, earliestRemaining, err := s.cfg.Upstream.UserResourceDetailedWithExpiry(a, expiringSoon)
+		remain, total, expiring, batches, err := s.cfg.Upstream.UserResourceBatches(a, expiringSoon)
 		if err != nil {
 			log.Printf("user-resource %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			continue
 		}
-		s.cfg.Pool.ReenableIfCredits(st.UID, remain, total)
-		s.cfg.Pool.SetCreditsDetailed(st.UID, remain, total, expiring, earliestAt, earliestRemaining)
+		s.cfg.Pool.ApplyCreditBatches(st.UID, remain, total, expiring, batches, true)
 	}
 	s.RunStreakBonusNow()
 }
@@ -643,13 +642,12 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 		go func(a *auth.Auth, uid string) {
 			defer wg.Done()
 			defer s.balanceInFlight.Delete(uid)
-			remain, total, expiring, earliestAt, earliestRemaining, err := s.cfg.Upstream.UserResourceDetailedWithExpiry(a, expiringSoon)
+			remain, total, expiring, batches, err := s.cfg.Upstream.UserResourceBatches(a, expiringSoon)
 			if err != nil {
 				log.Printf("balance %s: %v", logfmt.Label(uid, a.Nickname), err)
 				return
 			}
-			s.cfg.Pool.ReenableIfCredits(uid, remain, total)
-			s.cfg.Pool.SetCreditsDetailed(uid, remain, total, expiring, earliestAt, earliestRemaining)
+			s.cfg.Pool.ApplyCreditBatches(uid, remain, total, expiring, batches, true)
 		}(a, st.UID)
 		// 拟人间隔：账号间错峰启动（Hub「账号间拟人间隔护栏」）——全池同时打余额
 		// 接口是一次性流量尖峰，上游侧观感是脚本化行为。200ms~600ms 随机错峰，

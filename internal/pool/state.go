@@ -142,8 +142,8 @@ func (p *Pool) ReenableIfCredits(uid string, remain, total int64) {
 		// ReenableIfCredits 只有聚合余额上下文；到期明细必须由 SetCreditsDetailed
 		// 重新写入，不能沿用旧窗口/旧批次的缓存。
 		e.creditsExpiring = 0
-		e.creditsEarliestExpiry = time.Time{}
-		e.creditsEarliestRemaining = 0
+		e.batches = nil
+		e.spentMicros = 0
 		p.dirty.Store(true)
 	}
 }
@@ -221,26 +221,7 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 		return
 	}
 	if credit > 0 {
-		d := int64(credit + 0.5) // 四舍五入
-		if d > e.credits {
-			d = e.credits // 钳 0：扣穿（对账延迟/消费早于记账）不产生负余额
-		}
-		e.credits -= d
-		if e.creditsExpiring > 0 {
-			if d > e.creditsExpiring {
-				e.creditsExpiring = 0
-			} else {
-				e.creditsExpiring -= d
-			}
-		}
-		if e.creditsEarliestRemaining > 0 {
-			if d >= e.creditsEarliestRemaining {
-				e.creditsEarliestRemaining = 0
-				e.creditsEarliestExpiry = time.Time{}
-			} else {
-				e.creditsEarliestRemaining -= d
-			}
-		}
+		e.spend(credit, time.Now())
 	}
 	if e.modelCost == nil {
 		e.modelCost = make(map[string]modelCostEntry)
@@ -539,6 +520,7 @@ func (p *Pool) List() []Status {
 }
 func (p *Pool) statusOf(uid string, e *entry) Status {
 	now := time.Now()
+	b := e.nextBatch(now)
 	st := Status{
 		UID: uid,
 		// 限额台账（issue #36）：仅「带解析时间 6004 的模型级软冷却」仍在生效时非空，
@@ -552,8 +534,8 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Credits:                  e.credits,
 		CreditsTotal:             e.creditsTotal,
 		CreditsExpiring:          e.creditsExpiring,
-		CreditsEarliestExpiry:    e.creditsEarliestExpiry,
-		CreditsEarliestRemaining: e.creditsEarliestRemaining,
+		CreditsEarliestExpiry:    b.At,
+		CreditsEarliestRemaining: b.Remaining,
 		Cooling:                  now.Before(e.until) || now.Before(e.breakerUntil),
 		Reason:                   e.reason,
 		Disabled:                 e.disabled,

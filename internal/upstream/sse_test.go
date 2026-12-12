@@ -2,9 +2,10 @@ package upstream
 
 import (
 	"bytes"
-	"io"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -910,6 +911,21 @@ func TestUserResourceDetailedWithExpirySnapshot(t *testing.T) {
 		t.Fatalf("earliest=%v/%d want %v/25", earliestAt, earliestRemaining, soon)
 	}
 }
+func TestResourceBatchDeadlines(t *testing.T) {
+	at := time.Now().Add(20 * 24 * time.Hour).Truncate(time.Millisecond)
+	payload := fmt.Sprintf(`{"code":0,"data":{"Response":{"Data":{"Accounts":[
+	{"CapacityRemain":5,"DeductionEndTime":%d,"CycleEndTime":"2099-12-01 00:00:00"},
+	{"CapacityRemain":4,"DeductionEndTime":%d},
+	{"CapacityRemain":1,"DeductionEndTime":1,"CycleEndTime":"2099-12-01 00:00:00"},
+	{"CapacityRemain":3,"CycleEndTime":"2099-10-01 00:00:00"}
+	]}}}}`, at.UnixMilli(), at.UnixMilli())
+	c := testClient(func(*http.Request) (*http.Response, error) { return jsonResp(200, payload), nil })
+	_, _, soon, b, err := c.UserResourceBatches(&auth.Auth{UID: "a"}, 7*24*time.Hour)
+	if err != nil || soon != 0 || len(b) != 2 || !b[0].At.Equal(at) || b[0].Remaining != 9 || b[1].Remaining != 3 {
+		t.Fatal(b, soon, err)
+	}
+}
+
 func TestCreditPackagesExpiryTimestamp(t *testing.T) {
 	end := time.Now().In(softRateResetLoc).Add(7 * 24 * time.Hour).Truncate(time.Second)
 	c := testClient(func(r *http.Request) (*http.Response, error) {

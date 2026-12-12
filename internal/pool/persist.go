@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/credits"
 )
 
 var flushInterval = 5 * time.Second
@@ -141,27 +142,25 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			errTotal = int64(s.ErrCount)
 		}
 		e := &entry{
-			a:                        &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
-			credits:                  s.Credits,
-			creditsTotal:             s.CreditsTotal,
-			creditsExpiring:          s.CreditsExpiring,
-			creditsEarliestExpiry:    s.CreditsEarliestExpiry,
-			creditsEarliestRemaining: s.CreditsEarliestRemaining,
-			disabled:                 s.Disabled,
-			paused:                   s.Paused,
-			priority:                 s.Priority,
-			reason:                   s.Reason,
-			until:                    s.Until,
-			coolKind:                 s.CoolKind,
-			successCount:             s.SuccessCount,
-			errTotal:                 errTotal,
-			lastErr:                  s.LastErr,
-			lastSuccess:              s.LastSuccess,
-			lastCheckinDay:           s.LastCheckinDay,
-			tokenUsage:               s.TokenUsage,
-			softStreak:               s.SoftStreak,
-			sessionDeadFails:         s.SessionDeadFails,
-			consecutiveFails:         s.ConsecutiveFails,
+			a:                &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
+			credits:          s.Credits,
+			creditsTotal:     s.CreditsTotal,
+			creditsExpiring:  s.CreditsExpiring,
+			disabled:         s.Disabled,
+			paused:           s.Paused,
+			priority:         s.Priority,
+			reason:           s.Reason,
+			until:            s.Until,
+			coolKind:         s.CoolKind,
+			successCount:     s.SuccessCount,
+			errTotal:         errTotal,
+			lastErr:          s.LastErr,
+			lastSuccess:      s.LastSuccess,
+			lastCheckinDay:   s.LastCheckinDay,
+			tokenUsage:       s.TokenUsage,
+			softStreak:       s.SoftStreak,
+			sessionDeadFails: s.SessionDeadFails,
+			consecutiveFails: s.ConsecutiveFails,
 		}
 		// 到期快照按当前时刻惰性清洗：已过期、零剩余或超出总余额的脏数据不恢复。
 		if e.creditsExpiring < 0 {
@@ -170,13 +169,14 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 		if e.creditsExpiring > e.credits {
 			e.creditsExpiring = e.credits
 		}
-		if e.creditsEarliestRemaining < 0 || e.creditsEarliestRemaining > e.credits {
-			e.creditsEarliestRemaining = 0
+		if len(s.Batches) == 0 && s.CreditsEarliestRemaining > 0 && s.CreditsEarliestRemaining <= e.credits {
+			s.Batches = []credits.Batch{{At: s.CreditsEarliestExpiry, Remaining: s.CreditsEarliestRemaining}}
 		}
-		if e.creditsEarliestRemaining == 0 || e.creditsEarliestExpiry.IsZero() || !now.Before(e.creditsEarliestExpiry) {
-			e.creditsEarliestExpiry = time.Time{}
-			e.creditsEarliestRemaining = 0
+		e.batches = credits.Normalize(s.Batches, e.credits, now)
+		if s.SpentMicros > 0 && s.SpentMicros < microCredit && e.credits > 0 {
+			e.spentMicros = s.SpentMicros
 		}
+
 		// 熔断器持久化恢复：breakerUntil 未过期才恢复（过期不复活），retryCount 仅在
 		// 熔断仍有效时保留（否则归零，不保留无用退避指数）。
 		if s.BreakerUntil != nil && now.Before(*s.BreakerUntil) {
@@ -284,7 +284,10 @@ func (p *Pool) stateOverviewLocked() stateFile {
 	now := time.Now()
 	sf := stateFile{Accounts: map[string]stateAccount{}}
 	for uid, e := range p.byUID {
+		b := e.nextBatch(now)
 		s := stateAccount{
+			Batches:                  append([]credits.Batch(nil), e.batches...),
+			SpentMicros:              e.spentMicros,
 			Credits:                  e.credits,
 			CreditsTotal:             e.creditsTotal,
 			Disabled:                 e.disabled,
@@ -303,8 +306,8 @@ func (p *Pool) stateOverviewLocked() stateFile {
 			SessionDeadFails:         e.sessionDeadFails,
 			ConsecutiveFails:         e.consecutiveFails,
 			CreditsExpiring:          e.creditsExpiring,
-			CreditsEarliestExpiry:    e.creditsEarliestExpiry,
-			CreditsEarliestRemaining: e.creditsEarliestRemaining,
+			CreditsEarliestExpiry:    b.At,
+			CreditsEarliestRemaining: b.Remaining,
 		}
 		// 熔断截止：仅未过期才落盘（指针 nil 才能被 omitempty 真省略）。
 		if !e.breakerUntil.IsZero() && now.Before(e.breakerUntil) {
