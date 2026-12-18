@@ -61,6 +61,9 @@ func (c *Client) sendAccount(req *http.Request, a *auth.Auth, chat bool) (*http.
 		client = c.chatHTTP()
 	}
 	if c.Egress == nil {
+		if egress.RequiresHighSpeed(req.Context()) {
+			return nil, &egress.EgressError{Code: "proxy_speed_mismatch", Stage: "no_manager"}
+		}
 		return client.Do(req)
 	}
 	h := c.fixedRoute

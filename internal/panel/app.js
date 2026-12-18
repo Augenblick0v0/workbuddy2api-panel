@@ -1060,6 +1060,7 @@ const CFG_MAP = {
   degrade_cooldown_max: ['pool', 'degrade_cooldown_max'],
   cost_explore_interval: ['pool', 'cost_explore_interval'],
   credit_floor: ['pool', 'credit_floor'],
+  proxy_speed_routing: ['pool', 'proxy_speed_routing'], proxy_large_body_kib: ['pool', 'proxy_large_body_kib'],
   expiry_strategy: ['pool', 'expiry_strategy'], expiring_soon: ['pool', 'expiring_soon'],
   model_busy_max_retries: ['server', 'model_busy_max_retries'],
   soft_rate: ['cooldown', 'soft_rate'], soft_rate_max: ['cooldown', 'soft_rate_max'],
@@ -1124,7 +1125,20 @@ function put(obj, path, val) {
   o[path[path.length - 1]] = val;
 }
 
+async function showProxyCapacity() {
+  const el = $('proxySpeedCapacity');
+  if (!el) return;
+  el.textContent = '正在核对高速账号…';
+  try {
+    const { high_speed_ready: counts } = await api('proxies');
+    const empty = !counts.cn && !counts.global;
+    el.className = empty ? 'tag warn' : 'hint';
+    el.textContent = empty ? '暂无就绪高速账号，请先在代理管理标记并绑定高速代理。' :
+      `当前就绪高速账号：CN ${counts.cn} · Global ${counts.global}（不含模型限制）`;
+  } catch { el.textContent = '无法核对高速账号，启用前请检查代理绑定。'; }
+}
 async function loadConfig() {
+  showProxyCapacity();
   loadProtocolDiagnostics();
   try {
     const d = await api('config');
@@ -1137,7 +1151,7 @@ async function loadConfig() {
       const v = dig(cfgLoaded, path);
       if (el.type === 'checkbox') el.checked = !!v;
       else if (Array.isArray(v)) el.value = v.join(', ');
-      else el.value = v == null ? (name === 'model_busy_max_retries' ? 5 : '') : v;
+      else el.value = v == null ? (name === 'model_busy_max_retries' ? 5 : name === 'proxy_large_body_kib' ? 256 : '') : v;
     }
     markDurationFields(); // 回填后重置校验态（清掉残留红框；现值来自后端必然合法）
     // 策略下拉必须回填出「实际生效」的档位：后端可能还没有 pool.expiry_strategy
@@ -1322,10 +1336,13 @@ function proxyErrorText(e) {
 function proxyOperationID() {
   return 'panel-' + (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
 }
+function proxySpeedLabel(slot) {
+  return slot.speed_tier === 'high' ? '高速' : slot.speed_tier === 'low' ? '低速' : '未标记（按低速）';
+}
 function proxySlotLabel(id) {
   if (!id) return '显式直连';
   const slot = proxyData?.slots.find(s => s.id === id);
-  return slot ? (slot.name || slot.id) + ' · ' + slot.id : id + '（槽缺失）';
+  return slot ? (slot.name || slot.id) + ' · ' + slot.id + ' · ' + proxySpeedLabel(slot) : id + '（槽缺失）';
 }
 function proxyRouteHTML(binding) {
   if (!binding) return '<span class="note">路由状态待载入</span>';
@@ -1430,7 +1447,7 @@ async function loadProxies(quiet) {
 function renderProxySlots() {
   $('proxySlots').innerHTML = proxyData.slots.length ? proxyData.slots.map(slot =>
     '<article class="proxy-card"><header><h3>' + esc(slot.name || slot.id) + '</h3><span class="tag ' + (slot.enabled ? 'ok' : 'warn') + '">' + (slot.enabled ? '启用' : '停用') + '</span></header>' +
-    '<div class="proxy-card-body"><div class="proxy-endpoint">' + esc(slot.scheme + '://' + slot.host + ':' + slot.port) + '</div>' +
+    '<div class="proxy-card-body"><div><span class="tag ' + (slot.speed_tier === 'high' ? 'ok' : '') + '">' + proxySpeedLabel(slot) + '</span></div><div class="proxy-endpoint">' + esc(slot.scheme + '://' + slot.host + ':' + slot.port) + '</div>' +
     '<div class="hint">' + esc(slot.id) + ' · 代际 ' + slot.transport_generation + ' · ' + slot.binding_count + ' 个绑定 · ' + (slot.has_password ? '密码已设置' : '未设置密码') + '</div>' +
     '<div class="proxy-probe">' + proxyProbeHTML(slot) + '</div>' +
     '<div class="proxy-actions"><button class="xs" data-p="edit" data-id="' + esc(slot.id) + '">编辑</button>' +
@@ -1463,6 +1480,7 @@ function openProxyEditor(id) {
   f.host.value = slot?.host || ''; f.port.value = slot?.port || 8080;
   f.username.value = slot?.username || ''; f.password.value = ''; f.clear_password.checked = false;
   f.enabled.checked = slot ? slot.enabled : true;
+  f.speed_tier.value = slot?.speed_tier || 'low';
   $('proxyEditorTitle').textContent = slot ? '编辑代理槽 · ' + slot.id : '添加代理槽';
   $('proxyEditorVersion').textContent = '基于 r' + proxyEditor.revision + ' · 密码留空保持原值；勾选清除才删除密码';
   $('proxyEditorError').textContent = '';
@@ -1479,6 +1497,7 @@ async function saveProxyEditor(ev) {
   if (!proxyEditor || $('btnProxySave').disabled) return;
   const edit = proxyEditor, f = $('proxyForm').elements;
   const body = { revision: edit.revision, name: f.name.value.trim(), scheme: f.scheme.value, host: f.host.value.trim(), port: Number(f.port.value), username: f.username.value, enabled: f.enabled.checked };
+  body.speed_tier = f.speed_tier.value;
   if (f.password.value) body.password = f.password.value;
   if (f.clear_password.checked) body.clear_password = true;
   if (!edit.id) body.operation_id = edit.operationID;

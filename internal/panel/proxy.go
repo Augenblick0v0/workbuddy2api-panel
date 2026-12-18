@@ -19,6 +19,7 @@ import (
 
 // Never marshal an egress.Config/Slot directly from management handlers.
 type proxySlotDTO struct {
+	SpeedTier    string              `json:"speed_tier"`
 	ID           string              `json:"id"`
 	Name         string              `json:"name"`
 	Enabled      bool                `json:"enabled"`
@@ -117,7 +118,7 @@ func (p *Panel) proxyList(w http.ResponseWriter, r *http.Request) {
 	}
 	slots := make([]proxySlotDTO, 0, len(c.Slots))
 	for id, s := range c.Slots {
-		dto := proxySlotDTO{ID: id, Name: s.Name, Enabled: s.Enabled, Scheme: s.Scheme, Host: s.Host, Port: s.Port, Username: s.Username, HasPassword: s.Password != "", Generation: s.TransportGeneration, BindingCount: counts[id]}
+		dto := proxySlotDTO{SpeedTier: s.SpeedTier, ID: id, Name: s.Name, Enabled: s.Enabled, Scheme: s.Scheme, Host: s.Host, Port: s.Port, Username: s.Username, HasPassword: s.Password != "", Generation: s.TransportGeneration, BindingCount: counts[id]}
 		if probe, ok := c.ProbeResults[id]; ok {
 			cp := probe
 			dto.Probe = &cp
@@ -139,23 +140,49 @@ func (p *Panel) proxyList(w http.ResponseWriter, r *http.Request) {
 			accounts[uid] = map[string]any{"assigned": true, "slot_id": id, "route": p.cfg.Egress.Status(uid), "orphan": true}
 		}
 	}
-	writeJSON(w, 200, map[string]any{"revision": c.Revision, "slots": slots, "accounts": accounts})
+	ready := map[string]int{"cn": 0, "global": 0}
+	if p.cfg.Pool != nil {
+		for realm := range ready {
+			for _, uid := range p.cfg.Pool.AvailableUIDsForRealm(realm) {
+				if c.Slots[c.Bindings[uid]].SpeedTier == egress.SpeedHigh && p.cfg.Egress.Status(uid).State == "ready" {
+					ready[realm]++
+				}
+			}
+		}
+	}
+	writeJSON(w, 200, map[string]any{"revision": c.Revision, "slots": slots, "accounts": accounts, "high_speed_ready": ready})
+}
+
+// Reject unknown, null and empty values, but let old PATCH clients omit the field.
+type speedInput string
+
+func (v *speedInput) UnmarshalJSON(raw []byte) error {
+	var s string
+	if json.Unmarshal(raw, &s) != nil || (s != egress.SpeedHigh && s != egress.SpeedLow) {
+		return errors.New("invalid speed_tier")
+	}
+	*v = speedInput(s)
+	return nil
 }
 
 type proxyEdit struct {
-	Revision      *uint64 `json:"revision"`
-	OperationID   string  `json:"operation_id,omitempty"`
-	Name          *string `json:"name,omitempty"`
-	Enabled       *bool   `json:"enabled,omitempty"`
-	Scheme        *string `json:"scheme,omitempty"`
-	Host          *string `json:"host,omitempty"`
-	Port          *int    `json:"port,omitempty"`
-	Username      *string `json:"username,omitempty"`
-	Password      *string `json:"password,omitempty"`
-	ClearPassword bool    `json:"clear_password,omitempty"`
+	SpeedTier     speedInput `json:"speed_tier,omitempty"`
+	Revision      *uint64    `json:"revision"`
+	OperationID   string     `json:"operation_id,omitempty"`
+	Name          *string    `json:"name,omitempty"`
+	Enabled       *bool      `json:"enabled,omitempty"`
+	Scheme        *string    `json:"scheme,omitempty"`
+	Host          *string    `json:"host,omitempty"`
+	Port          *int       `json:"port,omitempty"`
+	Username      *string    `json:"username,omitempty"`
+	Password      *string    `json:"password,omitempty"`
+	ClearPassword bool       `json:"clear_password,omitempty"`
 }
 
 func editSlot(s egress.Slot, in proxyEdit) egress.Slot {
+	if in.SpeedTier != "" {
+		s.SpeedTier = string(in.SpeedTier)
+	}
 	if in.Name != nil {
 		s.Name = strings.TrimSpace(*in.Name)
 	}
@@ -271,7 +298,7 @@ func (p *Panel) proxyCreate(w http.ResponseWriter, r *http.Request) {
 	if p.replayProxyOp(w, in.OperationID, fp) {
 		return
 	}
-	s := editSlot(egress.Slot{Enabled: true}, in)
+	s := editSlot(egress.Slot{Enabled: true, SpeedTier: egress.SpeedLow}, in)
 	if !validProxySlot(s) {
 		proxyError(w, 400, "invalid_proxy_config")
 		return

@@ -100,6 +100,9 @@ func validate(c Config) error {
 		return &EgressError{Code: "proxy_invalid_config", Stage: "schema"}
 	}
 	for id, s := range c.Slots {
+		if s.SpeedTier != "" && s.SpeedTier != SpeedLow && s.SpeedTier != SpeedHigh {
+			return &EgressError{Code: "proxy_invalid_config", SlotID: id, Stage: "speed_tier"}
+		}
 		seq, e := strconv.ParseUint(strings.TrimPrefix(id, "slot-"), 10, 64)
 		if !strings.HasPrefix(id, "slot-") || e != nil || seq == 0 || seq >= c.NextSlotSeq || s.ID != id || s.TransportGeneration == 0 || s.Port < 1 || s.Port > 65535 || !ValidProtocol(s.Scheme, s.Username, s.Password) || strings.TrimSpace(s.Host) != s.Host || s.Host == "" || strings.ContainsAny(s.Host, "/@?#\\ \t\r\n") || strings.ContainsAny(s.Username+s.Password, "\r\n") {
 			return &EgressError{Code: "proxy_invalid_config", SlotID: id, Stage: "slot"}

@@ -32,7 +32,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.15.5"
+const appVersion = "1.15.6"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -270,6 +270,8 @@ func main() {
 	// live 承载可热改字段（api_key/soft_rate/脱敏开关），面板保存配置时在线替换。
 	live := livecfg.New(livecfg.Snapshot{
 		APIKey:               cfg.APIKey,
+		ProxySpeedRouting:    cfg.Pool.ProxySpeedRouting,
+		ProxyLargeBodyBytes:  int64(cfg.Pool.ProxyLargeBodyKiB) * 1024,
 		SoftCooldown:         cfg.SoftRateDur,
 		ModelBusyMaxRetries:  &cfg.Server.ModelBusyMaxRetries,
 		SanitizeFingerprints: cfg.Features.SanitizeBlacklistFingerprints,
@@ -528,6 +530,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	// 4) 热应用：能立即生效的字段全部应用，并列出仍需重启的字段。
 	live.Store(livecfg.Snapshot{
 		APIKey:               newCfg.APIKey,
+		ProxySpeedRouting:    newCfg.Pool.ProxySpeedRouting,
+		ProxyLargeBodyBytes:  int64(newCfg.Pool.ProxyLargeBodyKiB) * 1024,
 		SoftCooldown:         newCfg.SoftRateDur,
 		ModelBusyMaxRetries:  &newCfg.Server.ModelBusyMaxRetries,
 		SanitizeFingerprints: newCfg.Features.SanitizeBlacklistFingerprints,

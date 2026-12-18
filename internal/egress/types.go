@@ -14,7 +14,14 @@ import (
 	"time"
 )
 
+const (
+	SpeedHigh = "high"
+	SpeedLow  = "low"
+)
+
+// SpeedTier is an operator label, not a transport parameter. Empty legacy slots are low.
 type Slot struct {
+	SpeedTier           string `json:"speed_tier,omitempty"`
 	ID                  string `json:"id"`
 	Name                string `json:"name"`
 	Enabled             bool   `json:"enabled"`
@@ -122,7 +129,7 @@ func HTTPStatus(err error) int {
 		return 409
 	case "proxy_store_failed":
 		return 500
-	case "proxy_unavailable", "proxy_waf_blocked", "proxy_route_required", "proxy_account_transition":
+	case "proxy_speed_mismatch", "proxy_high_speed_unavailable", "proxy_unavailable", "proxy_waf_blocked", "proxy_route_required", "proxy_account_transition":
 		return 503
 	case "proxy_timeout", "upstream_timeout":
 		return 504
@@ -167,6 +174,16 @@ func (h *RouteHandle) Release() {
 		return
 	}
 	h.release.Do(func() { h.released.Store(true); h.manager.releaseRef(h.transportKey, true) })
+}
+
+type speedContextKey struct{}
+
+// RequireHighSpeed scopes the admission rule to this chat attempt only.
+func RequireHighSpeed(ctx context.Context) context.Context {
+	return context.WithValue(ctx, speedContextKey{}, true)
+}
+func RequiresHighSpeed(ctx context.Context) bool {
+	return ctx.Value(speedContextKey{}) == true
 }
 
 type routeContextKey struct{}

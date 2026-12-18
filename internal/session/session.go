@@ -188,7 +188,35 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 		delete(r.entries, key) // 失效：清掉再分配
 	}
 
-	uids := r.availableSlice(model)
+	uid, ok := r.chooseNewLocked(key, r.availableSlice(model))
+	if !ok {
+		return "", false
+	}
+	prev, existed := r.entries[key]
+	r.entries[key] = entry{uid: uid, lastActive: now}
+	if existed && prev.uid != uid {
+		r.cfg.Store.DelBind(key)
+	}
+	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
+	return uid, true
+}
+
+// SelectEligible only considers request-qualified accounts. Do not evict a
+// valid text binding on a failed image request: Bind commits after success.
+func (r *Router) SelectEligible(key string, uids []string) (string, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if e, found := r.entries[key]; found && !expired(e, time.Now(), r.cfg.TTL) {
+		for _, uid := range uids {
+			if uid == e.uid {
+				return uid, true
+			}
+		}
+	}
+	return r.chooseNewLocked(key, uids)
+}
+
+func (r *Router) chooseNewLocked(key string, uids []string) (string, bool) {
 	if r.cfg.PreferNew != nil {
 		uids = r.cfg.PreferNew(uids)
 	}
@@ -211,15 +239,7 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 	if len(pool2) == 0 {
 		pool2 = uids
 	}
-	uid := pool2[hashIndex(key, len(pool2))]
-
-	prev, existed := r.entries[key]
-	r.entries[key] = entry{uid: uid, lastActive: now}
-	if existed && prev.uid != uid {
-		r.cfg.Store.DelBind(key)
-	}
-	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
-	return uid, true
+	return pool2[hashIndex(key, len(pool2))], true
 }
 
 // touch 滚动 lastActive 并异步镜像（只在快路径命中时写最后一次）。

@@ -313,10 +313,14 @@ func (p *Pool) Acquire(uid string) bool {
 // another request may have cooled this account/model after Pick returned it.
 // Existing in-flight requests are not cancelled; task maintenance is unchanged.
 func (p *Pool) AcquireForModel(uid, model string) bool {
+	return p.AcquireEligible(uid, model, nil)
+}
+
+func (p *Pool) AcquireEligible(uid, model string, allow RouteFilter) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	e, ok := p.byUID[uid]
-	if !ok || !p.routeOK(uid) {
+	if !ok || !allow.Allows(uid) || !p.routeOK(uid) {
 		return false
 	}
 	if p.strictCooldown && !e.healthyForModel(time.Now(), model) {

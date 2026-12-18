@@ -1114,6 +1114,14 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
                 <span class="hint">改动需重启进程</span></label>
             </div>
             <div class="grid2">
+              <label class="fld"><span class="lb"><input name="proxy_speed_routing" type="checkbox"> 代理分级路由</span>
+                <span class="hint">启用后，图片或超阈值请求只走标为高速的代理；无可用高速账号时返回 503。小请求沿用原路由。</span>
+                <span class="hint" id="proxySpeedCapacity" role="status"></span></label>
+              <label class="fld"><span class="lb">大请求阈值（KiB）</span>
+                <input name="proxy_large_body_kib" type="number" min="1" step="1" value="256" required>
+                <span class="hint">按完整请求体计算，超过才分流；含图不受大小限制。保存后新请求生效。</span></label>
+            </div>
+            <div class="grid2">
               <label class="fld"><span class="lb">快过期路由策略</span>
                 <select name="expiry_strategy">
                   <option value="off">off — 关闭：不按到期加权，也不按到期排序</option>
@@ -1363,6 +1371,9 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <label class="fld"><span class="lb">协议</span><select name="scheme"><option value="http">HTTP</option><option value="https">HTTPS（验证代理证书）</option><option value="socks5">SOCKS5（代理端 DNS）</option><option value="socks5h">SOCKS5H（代理端 DNS）</option></select></label>
           <label class="fld"><span class="lb">端口</span><input name="port" type="number" min="1" max="65535" required></label>
         </div>
+        <label class="fld"><span class="lb">代理速度等级</span>
+          <select name="speed_tier"><option value="low">低速代理</option><option value="high">高速代理</option></select>
+          <span class="hint">同槽账号共享等级。启用分级后，只有高速代理能接收图片或大请求。</span></label>
         <label class="fld"><span class="lb">主机（不含协议、路径或认证）</span><input name="host" placeholder="proxy.example.com" required></label>
         <div class="grid2">
           <label class="fld"><span class="lb">用户名（可选）</span><input name="username" autocomplete="off" maxlength="1024"></label>

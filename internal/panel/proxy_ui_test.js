@@ -128,7 +128,7 @@ function harness() {
     elements.set(id, el); return el;
   }
   const form = element('proxyForm');
-  form.elements = Object.fromEntries(['name', 'host', 'port', 'scheme', 'username', 'password', 'clear_password', 'enabled'].map(k => [k, element('field-' + k)]));
+  form.elements = Object.fromEntries(['name', 'host', 'port', 'scheme', 'username', 'password', 'clear_password', 'enabled', 'speed_tier'].map(k => [k, element('field-' + k)]));
   const selects = [];
   let data = fixture();
   const ctx = {
@@ -381,4 +381,16 @@ test('switching to import cancels a late OAuth start before exposing its link', 
   resolveStart({ state: 'tab-late', url: 'https://official.example/' }); await start;
   assert.equal(h.eval('loginState'), null);
   assert.ok(h.calls.some(c => c.route === 'login/cancel' && c.body.state === 'tab-late'));
+});
+
+test('speed tier shows legacy, saves high and displays it on bound accounts', async () => {
+  const h = harness(); await h.ctx.loadProxies();
+  assert.match(h.ctx.accountRouteHTML('alice'), /未标记（按低速）/);
+  h.ctx.openProxyEditor('slot-1'); assert.equal(h.form.elements.speed_tier.value, 'low');
+  h.form.elements.speed_tier.value = 'high';
+  const d = fixture(); d.slots[0].speed_tier = 'high'; h.setData(d);
+  await h.ctx.saveProxyEditor({ preventDefault() {} });
+  assert.equal(h.calls.find(c => c.method === 'PATCH').body.speed_tier, 'high');
+  assert.match(h.ctx.accountRouteHTML('alice'), /高速/);
+  h.ctx.openProxyEditor('slot-1'); assert.equal(h.form.elements.speed_tier.value, 'high');
 });

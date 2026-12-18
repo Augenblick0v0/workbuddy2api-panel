@@ -16,6 +16,18 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/prompt"
 )
 
+// An explicit null must not silently restore the default when hot-saving.
+type bodyKiB int64
+
+func (v *bodyKiB) UnmarshalJSON(raw []byte) error {
+	var n int64
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return err
+	}
+	*v = bodyKiB(n)
+	return nil
+}
+
 // Config 顶层配置。
 type Config struct {
 	Listen    string `json:"listen"`     // ":7863"
@@ -235,8 +247,10 @@ type Config struct {
 		// 存在有效批次时，该账号选号权重 ×3（虚拟实例，见 pool 路由加权）；
 		// 不按到期时间排序、与批次金额无关（issue #101 对齐实现口径）。
 		// 关闭后完全不使用到期信息选号。
-		PreferExpiring bool   `json:"prefer_expiring"`
-		ExpiryStrategy string `json:"expiry_strategy,omitempty"`
+		PreferExpiring    bool    `json:"prefer_expiring"`
+		ExpiryStrategy    string  `json:"expiry_strategy,omitempty"`
+		ProxySpeedRouting bool    `json:"proxy_speed_routing"`
+		ProxyLargeBodyKiB bodyKiB `json:"proxy_large_body_kib"`
 		// ExpiringSoon 快过期积分窗口（如 "168h"=7天）：签到/余额刷新时，到期时间在
 		// 此窗口内的批次令账号命中上述 ×3 加权；窗口开大 → 命中账号变多、
 		// 偏好被稀释。空/0 = 禁用该加权门槛。
@@ -342,6 +356,7 @@ func Default() *Config {
 	c.Pool.IdleWeightPerHour = 0.5
 	c.Pool.IdleWeightMax = 5.0
 	c.Pool.PreferExpiring = true
+	c.Pool.ProxyLargeBodyKiB = 256
 	c.Pool.ExpiringSoon = "168h" // 快过期窗口默认 7 天：官方活动奖励积分多在两周内过期
 	// costTier 探索默认 30m（issue #136：垄断破除 + 搭车改道零新增请求）；"0" 关停。
 	c.Pool.CostExploreInterval = "30m"
@@ -507,6 +522,9 @@ func applyEnv(c *Config) {
 }
 
 func (c *Config) normalize() error {
+	if c.Pool.ProxyLargeBodyKiB < 1 || c.Pool.ProxyLargeBodyKiB > (1<<63-1)/1024 {
+		return fmt.Errorf("pool.proxy_large_body_kib: expected a positive KiB threshold within int64 byte range")
+	}
 	switch c.Pool.ExpiryStrategy {
 	case "", "strict", "weighted", "off":
 	default:

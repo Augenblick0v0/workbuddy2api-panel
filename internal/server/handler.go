@@ -603,6 +603,28 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	defer st.done()
 
+	// Read once: retries and prompt rewrites cannot relax the original requirement.
+	live := h.loadLive()
+	class, classErr := classifyChat(body, live.ProxyLargeBodyBytes)
+	reqHasImage := class.HasImage
+	var allow pool.RouteFilter
+	if live.ProxySpeedRouting {
+		if classErr != nil {
+			st.status = 400
+			st.outcome = reqlog.OutcomeHTTPError
+			writeOpenAIError(w, 400, "invalid_request", "invalid chat messages or content parts")
+			return
+		}
+		if class.RequireHigh {
+			allow = h.cfg.Upstream.Egress.HighSpeed
+			if pinnedUID != "" && !allow(pinnedUID) {
+				st.status = 503
+				st.outcome = reqlog.OutcomeHTTPError
+				writeOpenAIError(w, 503, "proxy_speed_mismatch", "pinned account requires a high-speed proxy for this request")
+				return
+			}
+		}
+	}
 	tried := map[string]bool{}
 	// refreshed401：本请求内已按「401 先刷新再换号」刷新过 token 的账号（每号一次）。
 	refreshed401 := map[string]bool{}
@@ -616,7 +638,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 会话级（RequestIDForKey(sessKey)），不悄悄退化成轮级——提取本身与粘性无关。
 	sessKey := session.ExtractKey(body)
 	stickyUID := ""
-	if h.cfg.Session != nil && sessKey != "" {
+	if h.cfg.Session != nil && sessKey != "" && (allow == nil || pinnedUID == "") {
 		if m := h.cfg.Upstream.Egress; m != nil {
 			if uid, ok := h.cfg.Session.Peek(sessKey); ok {
 				route := m.Status(uid)
@@ -637,7 +659,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		// 按模型解析：绑定号在**当前模型**被 6004 限额时视为不可用 → 重新分配，
 		// 而不是钉在限额号上反复失败（"限额后换不动号"的正解）。
-		if uid, ok := h.cfg.Session.ResolveForModel(sessKey, peek.Model); ok {
+		if allow != nil {
+			candidates := h.cfg.Pool.WeightedEligibleUIDs(bareModel, realm, allow)
+			stickyUID, _ = h.cfg.Session.SelectEligible(sessKey, candidates)
+		} else if uid, ok := h.cfg.Session.ResolveForModel(sessKey, peek.Model); ok {
 			stickyUID = uid
 		}
 	}
@@ -649,10 +674,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 入键（防不同会话同轮文本互撞）。
 	// 必须在下方 prompt.Rewrite 之前取——改写会动 messages 内容，之后取会让键漂移。
 	turnKey := session.TurnKey(body)
-
-	// gateway_hint 判定所需的请求形态（image_url part）：在改写前取（与 turnKey
-	// 同理）。11133「模型不支持图片」指向的前提。
-	reqHasImage := hasImagePart(body)
 
 	// 在途租约：成功选中即占名额；函数出口（含成功 return 与 panic）统一释放。
 	var heldUID string
@@ -671,7 +692,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 幂等：stickyUID 已空则空操作；不会误解绑其他轮的绑定。仅当 Session != nil 时 stickyUID 才会非空。
 	unbindSticky := func() {
 		if stickyUID != "" {
-			h.cfg.Session.Unbind(sessKey)
+			// Constrained selection is tentative until the success Bind below.
+			if allow == nil {
+				h.cfg.Session.Unbind(sessKey)
+			}
 			stickyUID = ""
 		}
 	}
@@ -885,7 +909,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 选号：/u/{ref} 定址 > 粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满）> 普通轮换。
 		var acct *auth.Auth
 		if busyUID != "" {
-			acct = h.cfg.Pool.PickByUIDForModel(busyUID, bareModel)
+			acct = h.cfg.Pool.PickEligibleUID(busyUID, bareModel, allow)
 			if acct == nil || (realm != "" && acct.Realm() != realm) {
 				writeOpenAIError(w, 503, "account_unavailable", "busy retry account is no longer available")
 				st.status = 503
@@ -894,7 +918,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		} else if pinnedUID != "" {
 			// 定址模式：只钉该号；不可用（冷却/禁用/该模型限流/在途满）立即说明，不换号。
-			acct = h.cfg.Pool.PickByUIDForModel(pinnedUID, bareModel)
+			acct = h.cfg.Pool.PickEligibleUID(pinnedUID, bareModel, allow)
+			if allow != nil && (acct == nil || acct.Realm() != realm) {
+				st.status = 503
+				st.outcome = reqlog.OutcomeHTTPError
+				writeOpenAIError(w, 503, "proxy_high_speed_unavailable", "pinned account is unavailable for this model and realm")
+				return
+			}
 			if acct == nil {
 				st.status = http.StatusServiceUnavailable
 				lastErr = fmt.Errorf("pinned account %s unavailable (cooling/disabled/model-limited/busy)", pinnedUID)
@@ -902,7 +932,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		} else if stickyUID != "" {
-			acct = h.cfg.Pool.PickByUIDForModel(stickyUID, bareModel)
+			acct = h.cfg.Pool.PickEligibleUID(stickyUID, bareModel, allow)
 			if acct == nil || (realm != "" && acct.Realm() != realm) {
 				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑，
 				// 本次回落普通轮换。
@@ -913,9 +943,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if acct == nil {
 			// 模型感知 + realm 感知选号：模型非空时启用 6004 模型级冷却豁免
 			// （healthyForModel），realm 谓词过滤跨域账号。
-			acct = h.cfg.Pool.PickExcludingForRealm(tried, bareModel, realm)
+			acct = h.cfg.Pool.PickEligible(tried, bareModel, realm, allow)
 		}
 		if acct == nil {
+			if allow != nil {
+				if lastErr != nil {
+					break
+				} // preserve a previous upstream error
+				st.status = 503
+				st.outcome = reqlog.OutcomeHTTPError
+				writeOpenAIError(w, 503, "proxy_high_speed_unavailable", "no eligible high-speed proxy account available")
+				return
+			}
 			if m := h.cfg.Upstream.Egress; m != nil {
 				for _, account := range h.cfg.Pool.List() {
 					if realm != "" && account.Realm != realm {
@@ -952,7 +991,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		tried[acct.UID] = true
 
 		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
-		if !h.cfg.Pool.AcquireForModel(acct.UID, bareModel) {
+		if !h.cfg.Pool.AcquireEligible(acct.UID, bareModel, allow) {
 			if busyUID != "" {
 				writeOpenAIError(w, 503, "account_unavailable", "busy retry account concurrency limit reached")
 				st.status = 503
@@ -1007,6 +1046,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		sendCtx := r.Context()
 		if budget != nil {
 			sendCtx = budget.ctx
+		}
+		if allow != nil {
+			sendCtx = egress.RequireHighSpeed(sendCtx)
+		}
+		if live.ProxySpeedRouting {
+			log.Printf("[server] proxy routing bytes=%d image=%t high_required=%t high_selected=%t", class.Bytes, class.HasImage, class.RequireHigh, h.cfg.Upstream.Egress.HighSpeed(acct.UID))
 		}
 		chatAttempts++
 		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(sendCtx, acct, body, clientIP, chatMeta)
@@ -1902,30 +1947,6 @@ func writeOpenAIErrorHint(w http.ResponseWriter, status int, code, msg, hint str
 			"gateway_hint": hint,
 		},
 	})
-}
-
-// hasImagePart 报告聊天请求体是否携带多模态 image_url part（OpenAI 兼容形态
-// messages[].content[] {type:"image_url"}）。畸形/其他形态一律 false（hint 侧
-// 宁缺勿滥：判不出带图就不给「模型不支持图片」指向）。
-func hasImagePart(body []byte) bool {
-	var peek struct {
-		Messages []struct {
-			Content []struct {
-				Type string `json:"type"`
-			} `json:"content"`
-		} `json:"messages"`
-	}
-	if json.Unmarshal(body, &peek) != nil {
-		return false
-	}
-	for _, m := range peek.Messages {
-		for _, p := range m.Content {
-			if p.Type == "image_url" {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // hintContext 组装 chatCompletions 的 gateway_hint 判定上下文：请求裸模型名 +

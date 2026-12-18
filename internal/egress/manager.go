@@ -154,6 +154,18 @@ func (m *Manager) Status(uid string) RouteStatus {
 	}
 	return s
 }
+
+// HighSpeed reads one immutable snapshot without copying credentials. Route
+// availability is still checked independently, including pending and WAF gates.
+func (m *Manager) HighSpeed(uid string) bool {
+	if m == nil {
+		return false
+	}
+	c := m.snapshot.Load()
+	id := c.Bindings[uid]
+	return id != "" && c.Slots[id].SpeedTier == SpeedHigh
+}
+
 func (m *Manager) Available(uid string) bool {
 	s := m.Status(uid)
 	return s.State == "direct" || s.State == "ready"

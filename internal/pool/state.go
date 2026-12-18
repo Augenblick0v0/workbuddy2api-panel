@@ -356,6 +356,13 @@ func (p *Pool) AvailableUIDsForModel(model string) []string {
 // 这是粘性能"换得动"的关键：绑定只记 uid，若只按账号级 healthy 校验，
 // 被模型级限额的号（账号整体仍健康）会被持续选中直到轮换次数耗尽。
 func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
+	return p.PickEligibleUID(uid, model, nil)
+}
+
+func (p *Pool) PickEligibleUID(uid, model string, allow RouteFilter) *auth.Auth {
+	if !allow.Allows(uid) {
+		return nil
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]

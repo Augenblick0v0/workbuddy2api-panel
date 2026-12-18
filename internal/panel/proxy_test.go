@@ -236,3 +236,35 @@ func TestProxyConcurrentIdempotencyRestartAndOrphans(t *testing.T) {
 		t.Fatal("ID reused", w.Code, w.Body)
 	}
 }
+
+func TestProxySpeedTier(t *testing.T) {
+	p := proxyPanel(t, "key")
+	const path = "/panel/api/proxies"
+	if w := proxyCall(t, p, "POST", path, `{"revision":0,"name":"A","scheme":"http","host":"p.invalid","port":80,"password":"fixture"}`, ""); w.Code != 201 {
+		t.Fatal(w.Body)
+	}
+	slot := func() egress.Slot { return p.cfg.Egress.Snapshot().Slots["slot-1"] }
+	if slot().SpeedTier != "low" {
+		t.Fatal("new default")
+	}
+	patch := func(b string, want int) {
+		t.Helper()
+		w := proxyCall(t, p, "PATCH", path+"/slot-1", b, "")
+		if w.Code != want {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+	for _, v := range []string{`"auto"`, `""`, `null`} {
+		patch(`{"revision":1,"speed_tier":`+v+`}`, 400)
+	}
+	patch(`{"revision":1,"speed_tier":"high"}`, 200)
+	patch(`{"revision":1,"speed_tier":"low"}`, 409)
+	patch(`{"revision":2,"name":"B"}`, 200)
+	if s := slot(); s.SpeedTier != "high" || s.TransportGeneration != 1 || s.Password != "fixture" {
+		t.Fatal("unexpected slot change")
+	}
+	w := proxyCall(t, p, "GET", path, "", "")
+	if !strings.Contains(w.Body.String(), `"speed_tier":"high"`) || strings.Contains(w.Body.String(), "fixture") {
+		t.Fatal("bad dto")
+	}
+}

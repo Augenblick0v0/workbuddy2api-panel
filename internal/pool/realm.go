@@ -42,6 +42,11 @@ func (p *Pool) AvailableUIDsForRealm(realm string) []string {
 // 该方法是现有 AvailableUIDsForModelRealm 的增量入口，不改变旧方法语义，也不
 // 修改配置、状态或 Redis schema。prefer_expiring=false 时退化为逐账号一次。
 func (p *Pool) WeightedAvailableUIDsForModelRealm(model, realm string) []string {
+	return p.WeightedEligibleUIDs(model, realm, nil)
+}
+
+// WeightedEligibleUIDs filters before expanding expiry-weighted virtual slots.
+func (p *Pool) WeightedEligibleUIDs(model, realm string, allow RouteFilter) []string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	now := time.Now()
@@ -54,7 +59,7 @@ func (p *Pool) WeightedAvailableUIDsForModelRealm(model, realm string) []string 
 			continue
 		}
 		// 与普通选号同口径：不可用代理或收费模型触底号不能占住最高优先级。
-		if !p.routeOK(uid) || p.floorBlockedForRealmModel(e, model, realm, now) {
+		if !allow.Allows(uid) || !p.routeOK(uid) || p.floorBlockedForRealmModel(e, model, realm, now) {
 			continue
 		}
 		if p.inFlightFull(e) {
