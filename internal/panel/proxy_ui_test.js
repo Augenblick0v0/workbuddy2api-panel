@@ -383,6 +383,16 @@ test('switching to import cancels a late OAuth start before exposing its link', 
   assert.ok(h.calls.some(c => c.route === 'login/cancel' && c.body.state === 'tab-late'));
 });
 
+test('speed tier labels both direct states as high without merging their binding controls', async () => {
+  const h = harness(); await h.ctx.loadProxies();
+  assert.match(h.ctx.accountRouteHTML('bob'), /未绑定 · 默认直连 · 高速/);
+  assert.match(h.el('proxyBindings').innerHTML, /value="__unassigned" selected>未绑定 · 默认直连 · 高速/);
+  const d = fixture(); d.accounts.bob.assigned = true; d.revision++; h.setData(d);
+  await h.ctx.loadProxies();
+  assert.match(h.ctx.accountRouteHTML('bob'), /显式直连 · 高速/);
+  assert.match(h.el('proxyBindings').innerHTML, /value="" selected>显式直连 · 高速/);
+});
+
 test('speed tier shows legacy, saves high and displays it on bound accounts', async () => {
   const h = harness(); await h.ctx.loadProxies();
   assert.match(h.ctx.accountRouteHTML('alice'), /未标记（按低速）/);

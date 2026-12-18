@@ -155,15 +155,20 @@ func (m *Manager) Status(uid string) RouteStatus {
 	return s
 }
 
-// HighSpeed reads one immutable snapshot without copying credentials. Route
-// availability is still checked independently, including pending and WAF gates.
-func (m *Manager) HighSpeed(uid string) bool {
-	if m == nil {
+// HighSpeed classifies the configured account route, not its availability.
+// Both unassigned and explicitly direct accounts are high-speed. A nonempty
+// binding must point to a high-speed slot; missing slots never imply direct.
+func (c *Config) HighSpeed(uid string) bool {
+	if c == nil || uid == "" {
 		return false
 	}
-	c := m.snapshot.Load()
 	id := c.Bindings[uid]
-	return id != "" && c.Slots[id].SpeedTier == SpeedHigh
+	return id == "" || c.Slots[id].SpeedTier == SpeedHigh
+}
+
+// HighSpeed reads one immutable snapshot without copying credentials.
+func (m *Manager) HighSpeed(uid string) bool {
+	return m != nil && m.snapshot.Load().HighSpeed(uid)
 }
 
 func (m *Manager) Available(uid string) bool {

@@ -141,6 +141,31 @@ func TestProxyManagementLifecycle(t *testing.T) {
 	}
 }
 
+func TestSpeedDirectCapacity(t *testing.T) {
+	p := proxyPanel(t, "key")
+	defer p.cfg.Pool.Close()
+	if _, err := p.cfg.Egress.Update(0, func(c *egress.Config) error {
+		c.Bindings["u1"] = ""
+		c.PendingAccounts["u3"] = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int) {
+		t.Helper()
+		w := proxyCall(t, p, "GET", "/panel/api/proxies", "", "")
+		var resp struct {
+			Ready map[string]int `json:"high_speed_ready"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp.Ready["cn"] != want || resp.Ready["global"] != 0 {
+			t.Fatalf("want %d ready, got %s", want, w.Body)
+		}
+	}
+	check(2) // explicit u1 and unbound u2, but not pending u3
+	p.cfg.Pool.Pause("u1")
+	check(1)
+}
+
 func TestProxyAssignmentPreservesExplicitDirect(t *testing.T) {
 	p := proxyPanel(t, "key")
 	w := proxyCall(t, p, "POST", "/panel/api/proxies", `{"revision":0,"name":"A","scheme":"http","host":"proxy.example","port":8080}`, "")

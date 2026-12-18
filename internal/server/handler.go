@@ -620,7 +620,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if pinnedUID != "" && !allow(pinnedUID) {
 				st.status = 503
 				st.outcome = reqlog.OutcomeHTTPError
-				writeOpenAIError(w, 503, "proxy_speed_mismatch", "pinned account requires a high-speed proxy for this request")
+				writeOpenAIError(w, 503, "proxy_speed_mismatch", "pinned account requires a high-speed route for this request")
 				return
 			}
 		}
@@ -952,7 +952,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				} // preserve a previous upstream error
 				st.status = 503
 				st.outcome = reqlog.OutcomeHTTPError
-				writeOpenAIError(w, 503, "proxy_high_speed_unavailable", "no eligible high-speed proxy account available")
+				writeOpenAIError(w, 503, "proxy_high_speed_unavailable", "no eligible account with a high-speed route available")
 				return
 			}
 			if m := h.cfg.Upstream.Egress; m != nil {

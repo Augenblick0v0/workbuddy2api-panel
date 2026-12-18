@@ -180,7 +180,7 @@ func (m *Manager) RoundTrip(req *http.Request) (_ *http.Response, returnedErr er
 	}
 	// Linearize admission with the binding/slot update, including metadata-only
 	// changes which intentionally leave the transport generation unchanged.
-	if RequiresHighSpeed(req.Context()) && (h.accountUID == "" || h.SlotID == "" || c.Bindings[h.accountUID] != h.SlotID || c.Slots[h.SlotID].SpeedTier != SpeedHigh) {
+	if RequiresHighSpeed(req.Context()) && (c.Bindings[h.accountUID] != h.SlotID || !c.HighSpeed(h.accountUID)) {
 		m.mu.Unlock()
 		return nil, &EgressError{Code: "proxy_speed_mismatch", Stage: "speed_tier"}
 	}

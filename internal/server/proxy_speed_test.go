@@ -54,11 +54,10 @@ func TestSpeedChatRouting(t *testing.T) {
 	defer p.Close()
 	p.SetRouteAvailable(m.Available)
 	p.SetExpiryStrategy("strict", true)
-	for _, id := range []string{"A", "B", "D"} {
+	for _, id := range []string{"A", "B"} {
 		p.Add(&auth.Auth{UID: id, AccessToken: "fixture", ExpiresAt: time.Now().Add(time.Hour).Unix()})
 	}
 	p.SetPriority("A", 100)
-	p.SetPriority("D", 50)
 	router := session.New(session.Config{Available: p.AvailableUIDs, PreferNew: p.PreferNew})
 	live := livecfg.New(livecfg.Snapshot{})
 	h := NewHandler(Config{Pool: p, Upstream: c, Session: router, Live: live})
@@ -91,7 +90,6 @@ func TestSpeedChatRouting(t *testing.T) {
 		t.Fatal("sticky", id)
 	}
 	call("/u/A", speedImage, 503, "proxy_speed_mismatch")
-	call("/u/D", speedImage, 503, "proxy_speed_mismatch")
 	call("/u/B", strings.Replace(speedImage, "glm-5.2", "global:glm-5.2", 1), 503, "proxy_high_speed_unavailable")
 	call("/u/B", speedImage, 200, "你好")
 	counts(2, 2)
@@ -129,6 +127,29 @@ func TestSpeedChatRouting(t *testing.T) {
 	}
 	wg.Wait()
 	counts(7, 9)
+	// D ranks below low-speed A but above high-speed B. Both forms of
+	// direct must participate in normal selection as well as pinned calls.
+	p.Add(&auth.Auth{UID: "D", AccessToken: "fixture", ExpiresAt: time.Now().Add(time.Hour).Unix()})
+	p.SetPriority("D", 50)
+	for i, mode := range []string{"unbound", "explicit"} {
+		if mode == "explicit" {
+			if _, err := m.Update(m.Snapshot().Revision, func(cfg *egress.Config) error {
+				cfg.Bindings["D"] = ""
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		call("", speedSmall, 200, "你好")
+		call("", speedImage, 200, "你好")
+		call("", large, 200, "你好")
+		call("/u/D", speedImage, 200, "你好")
+		call("/u/D", large, 200, "你好")
+		call("/u/A", large, 503, "proxy_speed_mismatch")
+		if low.Load() != int64(8+i) || high.Load() != 9 || direct.Load() != int64(4*(i+1)) {
+			t.Fatalf("%s low/high/direct %d %d %d", mode, low.Load(), high.Load(), direct.Load())
+		}
+	}
 	for _, a := range p.List() {
 		if a.InFlight != 0 {
 			t.Fatal("leaked lease")

@@ -1133,8 +1133,8 @@ async function showProxyCapacity() {
     const { high_speed_ready: counts } = await api('proxies');
     const empty = !counts.cn && !counts.global;
     el.className = empty ? 'tag warn' : 'hint';
-    el.textContent = empty ? '暂无就绪高速账号，请先在代理管理标记并绑定高速代理。' :
-      `当前就绪高速账号：CN ${counts.cn} · Global ${counts.global}（不含模型限制）`;
+    el.textContent = empty ? '暂无就绪高速账号，请检查直连账号或高速代理绑定。' :
+      `当前就绪高速账号：CN ${counts.cn} · Global ${counts.global}（含直连，未考虑模型限制）`;
   } catch { el.textContent = '无法核对高速账号，启用前请检查代理绑定。'; }
 }
 async function loadConfig() {
@@ -1340,7 +1340,7 @@ function proxySpeedLabel(slot) {
   return slot.speed_tier === 'high' ? '高速' : slot.speed_tier === 'low' ? '低速' : '未标记（按低速）';
 }
 function proxySlotLabel(id) {
-  if (!id) return '显式直连';
+  if (!id) return '显式直连 · 高速';
   const slot = proxyData?.slots.find(s => s.id === id);
   return slot ? (slot.name || slot.id) + ' · ' + slot.id + ' · ' + proxySpeedLabel(slot) : id + '（槽缺失）';
 }
@@ -1353,7 +1353,7 @@ function proxyRouteHTML(binding) {
   const labels = { pending: '凭据提交待完成 · 出站已停止', disabled: '代理停用', missing: '槽缺失', unavailable: '代理故障冷却', waf_blocked: '出口 WAF 等待', direct: '直连', ready: '代理就绪', proxy: '代理就绪', proxy_disabled: '代理停用', proxy_missing: '槽缺失', proxy_unavailable: '代理故障冷却', proxy_waf_blocked: '出口 WAF 等待' };
   const good = !probeWarning && ['direct', 'ready', 'proxy'].includes(route.state);
   return '<span class="tag ' + (good ? 'ok' : 'warn') + '">' + esc(probeWarning ? '代理已绑定 · 检测异常' : labels[route.state] || route.state || '待检查') + '</span>' +
-    '<div class="hint">' + esc(binding.assigned ? proxySlotLabel(binding.slot_id) : '未绑定 · 默认直连') +
+    '<div class="hint">' + esc(binding.assigned ? proxySlotLabel(binding.slot_id) : '未绑定 · 默认直连 · 高速') +
     (route.retry_after ? ' · ' + dur(route.retry_after) + ' 后可重试' : '') + '</div>' +
     (route.state === 'unavailable' && route.retry_after ? '<div class="hint">无需手动检测解锁；冷却后新请求仍尝试原代理，失败不回退直连。</div>' : '') +
     (probeWarning ? '<div class="hint">检测仅供参考；实际请求仍经此代理。</div>' : '');
@@ -1411,8 +1411,8 @@ function proxyProbeHTML(slot) {
     (expired ? '<div class="hint">成功结果已过期（超过 15 分钟），请重新检测。</div>' : '');
 }
 function proxyOptions(selected, includeUnassigned) {
-  return (includeUnassigned ? '<option value="__unassigned"' + (selected === '__unassigned' ? ' selected' : '') + '>未绑定 · 默认直连（保持）</option>' : '') +
-    '<option value=""' + (selected === '' ? ' selected' : '') + '>显式直连</option>' +
+  return (includeUnassigned ? '<option value="__unassigned"' + (selected === '__unassigned' ? ' selected' : '') + '>未绑定 · 默认直连 · 高速（保持）</option>' : '') +
+    '<option value=""' + (selected === '' ? ' selected' : '') + '>显式直连 · 高速</option>' +
     (proxyData?.slots || []).map(slot => '<option value="' + esc(slot.id) + '"' + (slot.id === selected ? ' selected' : '') + (!slot.enabled ? ' disabled' : '') + '>' + esc(proxySlotLabel(slot.id)) + (!slot.enabled ? '（停用）' : '') + '</option>').join('') +
     (selected && selected !== '__unassigned' && !(proxyData?.slots || []).some(s => s.id === selected) ? '<option selected disabled value="' + esc(selected) + '">' + esc(selected) + '（槽缺失）</option>' : '');
 }

@@ -144,7 +144,8 @@ func (p *Panel) proxyList(w http.ResponseWriter, r *http.Request) {
 	if p.cfg.Pool != nil {
 		for realm := range ready {
 			for _, uid := range p.cfg.Pool.AvailableUIDsForRealm(realm) {
-				if c.Slots[c.Bindings[uid]].SpeedTier == egress.SpeedHigh && p.cfg.Egress.Status(uid).State == "ready" {
+				route := p.cfg.Egress.Status(uid)
+				if route.SlotID == c.Bindings[uid] && c.HighSpeed(uid) && (route.State == "ready" || route.State == "direct") {
 					ready[realm]++
 				}
 			}

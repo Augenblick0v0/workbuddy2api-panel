@@ -1115,7 +1115,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             </div>
             <div class="grid2">
               <label class="fld"><span class="lb"><input name="proxy_speed_routing" type="checkbox"> 代理分级路由</span>
-                <span class="hint">启用后，图片或超阈值请求只走标为高速的代理；无可用高速账号时返回 503。小请求沿用原路由。</span>
+                <span class="hint">启用后，含图或超阈值请求只走高速代理或直连账号。显式直连和未绑定的默认直连均按高速处理。无可用高速账号时返回 503。无图小请求沿用原路由。</span>
                 <span class="hint" id="proxySpeedCapacity" role="status"></span></label>
               <label class="fld"><span class="lb">大请求阈值（KiB）</span>
                 <input name="proxy_large_body_kib" type="number" min="1" step="1" value="256" required>
@@ -1323,7 +1323,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <!-- 浏览器登录 -->
       <div id="addTabLogin" class="tab-panel">
         <div id="addPick">
-          <label class="fld"><span class="lb">OAuth 服务端出口（发起后锁定）</span><select id="addProxySlot"><option value="">显式直连</option></select></label>
+          <label class="fld"><span class="lb">OAuth 服务端出口（发起后锁定）</span><select id="addProxySlot"><option value="">显式直连 · 高速</option></select></label>
           <div class="proxy-notice proxy-oauth-notice">所选代理覆盖服务端 OAuth 请求、换取 Token 与入池后的维护。浏览器打开官方授权网页仍使用浏览器自己的网络；此设置不接管浏览器代理。</div>
           <div class="realm-row">
             <span class="hint" style="font-size:12px">版本：</span>
@@ -1373,7 +1373,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         </div>
         <label class="fld"><span class="lb">代理速度等级</span>
           <select name="speed_tier"><option value="low">低速代理</option><option value="high">高速代理</option></select>
-          <span class="hint">同槽账号共享等级。启用分级后，只有高速代理能接收图片或大请求。</span></label>
+          <span class="hint">同槽账号共享等级。启用分级后，图片或大请求只走高速代理或直连账号。代理故障不回退直连。</span></label>
         <label class="fld"><span class="lb">主机（不含协议、路径或认证）</span><input name="host" placeholder="proxy.example.com" required></label>
         <div class="grid2">
           <label class="fld"><span class="lb">用户名（可选）</span><input name="username" autocomplete="off" maxlength="1024"></label>
