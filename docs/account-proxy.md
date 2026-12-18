@@ -1,6 +1,6 @@
 # 账号固定出站代理
 
-## v1.15.6+direct.1 代理分级（可选）
+## v1.15.7 代理分级（可选）
 
 `POST /panel/api/proxies` 与 `PATCH /panel/api/proxies/{id}` 支持 `speed_tier`：`high` / `low`。新建省略默认 `low`，修改省略保留原值；旧槽空值按低速处理。仅改等级不重置探测、连接代际或绑定。`GET /panel/api/proxies` 返回槽等级与 `high_speed_ready`（CN 和 Global 各域当前可用的高速账号数，不保证特定模型可用）。
 
