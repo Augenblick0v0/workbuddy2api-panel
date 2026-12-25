@@ -9,6 +9,19 @@ let refTimer = null;
 let proxyData = null, proxyLoading = false, proxyEditor = null, proxyBatch = null;
 let proxyBindingRevision = null;
 const proxyBindingDirty = new Set();
+/* 代理池质量（T04）独立状态：与旧 proxyData 分离；轮询重绘只碰只读区。 */
+let qualityData = null, qualityLoading = false, qualityError = '';
+let qualityTab = 'list';
+let qualityLayout = localStorage.getItem('pqLayout') === 'card' ? 'card' : localStorage.getItem('pqLayout') === 'table' ? 'table' : 'auto';
+let qualityFilter = { q: '', status: '', grade: '', group: '', sort: 'default', dir: 1 };
+let qualitySelected = new Set();
+let qualityPage = 1, qualityPageSize = 25, qualityWholePool = false;
+let qualitySubmitting = false, qualityPendingIntent = null;
+let qualityJob = null, qualityJobTimer = null, qualityJobEpoch = 0, qualityJobBackoff = 0;
+let qualitySettings = null, qualitySettingsDirty = false;
+let qualitySettingsTargets = [];
+let qualityDrawer = null, qualityDrawerReturnFocus = null;
+let qualityMetaPreview = null, qualityImportPreview = null, qualityBulkPreview = null;
 let loginPolling = false, loginEpoch = 0, loginRebind = false;
 /* 视图级筛选状态（模块级声明放在文件顶部，避免顶层 go() 早于声明执行时踩 TDZ）。 */
 let mdFilter = { q: '', realm: '', cap: '', effort: '', promo: '', sort: 'default' };
@@ -49,7 +62,7 @@ async function api(path, opts = {}) {
   if (k) h['Authorization'] = 'Bearer ' + k;
   if (opts.body) h['Content-Type'] = 'application/json';
   const r = await fetch('/panel/api/' + path, Object.assign({}, opts, { headers: h }));
-  if (r.status === 401) { openKey(); throw new Error('密钥无效或未填写'); }
+  if (r.status === 401) { openKey(); throw Object.assign(new Error('密钥无效或未填写'), {status:401}); }
   const d = await r.json().catch(() => ({}));
   if (!r.ok) {
     const e = new Error(d.error || ('HTTP ' + r.status));
@@ -346,7 +359,7 @@ let lastPackagesAt = 0;
 let expFetching = false;                       // 到期卡片在途标记（防重复打上游）
 const EXP_FRESH_MS = 2 * 60 * 1000;            // 缓存新鲜窗口：2 分钟内复用
 
-const TITLES = { accounts: '账号池', usage: '用量', packages: '积分构成', taskscenter: '任务中心', models: '模型与档位', config: '配置', proxies: '账号代理', logs: '运行日志' };
+const TITLES = { accounts: '账号池', usage: '用量', packages: '积分构成', taskscenter: '任务中心', models: '模型与档位', config: '配置', proxies: '代理池', logs: '运行日志' };
 function go(v) {
   view = v;
   document.querySelectorAll('.view').forEach(s => s.hidden = s.id !== 'view-' + v);
@@ -354,7 +367,7 @@ function go(v) {
   $('ttl').textContent = TITLES[v];
   if (v === 'models' && !$('mdBody').children.length) loadModels();
   if (v === 'config') loadConfig();
-  if (v === 'proxies') { loadOverview(true); loadProxies(); }
+  if (v === 'proxies') { loadOverview(true); loadProxies(); loadQuality(true); }
   if (v === 'logs') loadLogs();
   if (v === 'usage') loadUsage();
   if (v === 'packages') loadPackages();
@@ -1436,6 +1449,9 @@ async function loadProxies(quiet) {
     renderProxySlots();
     renderProxyBindings();
     fillOAuthSlots();
+    renderQualitySelection();
+    renderQualityJob();
+    pqFillGroupOptions();
     if (view === 'accounts' && overviewData) renderAccounts(overviewData.accounts || []);
     return true;
   } catch (e) {
@@ -1443,17 +1459,6 @@ async function loadProxies(quiet) {
     if (!quiet) toast(proxyErrorText(e), 'err');
     return false;
   } finally { proxyLoading = false; }
-}
-function renderProxySlots() {
-  $('proxySlots').innerHTML = proxyData.slots.length ? proxyData.slots.map(slot =>
-    '<article class="proxy-card"><header><h3>' + esc(slot.name || slot.id) + '</h3><span class="tag ' + (slot.enabled ? 'ok' : 'warn') + '">' + (slot.enabled ? '启用' : '停用') + '</span></header>' +
-    '<div class="proxy-card-body"><div><span class="tag ' + (slot.speed_tier === 'high' ? 'ok' : '') + '">' + proxySpeedLabel(slot) + '</span></div><div class="proxy-endpoint">' + esc(slot.scheme + '://' + slot.host + ':' + slot.port) + '</div>' +
-    '<div class="hint">' + esc(slot.id) + ' · 代际 ' + slot.transport_generation + ' · ' + slot.binding_count + ' 个绑定 · ' + (slot.has_password ? '密码已设置' : '未设置密码') + '</div>' +
-    '<div class="proxy-probe">' + proxyProbeHTML(slot) + '</div>' +
-    '<div class="proxy-actions"><button class="xs" data-p="edit" data-id="' + esc(slot.id) + '">编辑</button>' +
-    '<button class="xs" data-p="toggle" data-id="' + esc(slot.id) + '">' + (slot.enabled ? '停用' : '启用') + '</button>' +
-    '<button class="xs" data-p="probe" data-id="' + esc(slot.id) + '"' + (!slot.enabled ? ' disabled' : '') + '>检测出口</button>' +
-    '<button class="xs danger" data-p="delete" data-id="' + esc(slot.id) + '">删除</button></div></div></article>').join('') : '<div class="empty">暂无代理槽。添加 HTTP / HTTPS / SOCKS5 代理后，再为账号固定绑定。</div>';
 }
 function renderProxyBindings() {
   if (proxyBindingDirty.size) {
@@ -1513,6 +1518,9 @@ async function proxySlotAction(action, id) {
   const slot = proxyData?.slots.find(s => s.id === id);
   if (!slot) return;
   if (action === 'edit') { openProxyEditor(id); return; }
+  if (action === 'detail') { openProxyDrawer(id); return; }
+  if (action === 'quality') { await pqStartJobForSlot(id, 'standard'); return; }
+  if (action === 'quick') { await pqStartJobForSlot(id, 'quick'); return; }
   const revision = proxyData.revision;
   if (action === 'delete' && !confirm('删除代理槽 ' + proxySlotLabel(id) + '？绑定与 OAuth 占用会阻止删除，ID 永不复用。')) return;
   if (action === 'toggle' && slot.enabled && !confirm('停用后该槽绑定账号的全部服务端请求将停止；不会回退直连。确认停用？')) return;
@@ -1594,10 +1602,25 @@ $('btnProxyEditorReload').onclick = async () => {
   if (await loadProxies()) openProxyEditor(id);
 };
 $('proxySlots').addEventListener('click', async ev => {
+  const sortBtn = ev.target.closest('button[data-pqsort]');
+  if (sortBtn) { pqSortBy(sortBtn.dataset.pqsort); return; }
+  const reset = ev.target.closest('button[data-pqreset]');
+  if (reset) {
+    qualityFilter = { q: '', status: '', grade: '', group: '', sort: 'default', dir: 1 };
+    $('pqSearch').value = ''; $('pqStatusFilter').value = ''; $('pqGradeFilter').value = ''; $('pqGroupFilter').value = ''; $('pqSort').value = 'default';
+    renderProxySlots();
+    return;
+  }
   const b = ev.target.closest('button[data-p]');
   if (!b || b.disabled) return;
   b.disabled = true;
   try { await proxySlotAction(b.dataset.p, b.dataset.id); } finally { b.disabled = false; }
+});
+$('proxySlots').addEventListener('change', ev => {
+  const t = ev.target;
+  if (!t || !t.dataset) return;
+  if (t.dataset.pqselect) { pqToggleSelect(t.dataset.pqselect, !!t.checked); return; }
+  if (t.dataset.pqall) { pqSelectAllVisible(!!t.checked); return; }
 });
 $('proxyBindings').addEventListener('change', ev => {
   const uid = ev.target.dataset.proxyUid;
@@ -1627,6 +1650,1498 @@ for (const id of ['proxyBatchRealm', 'proxyBatchUIDs']) $(id).addEventListener('
 addEventListener('beforeunload', ev => {
   if (proxyEditor?.dirty || proxyBindingDirty.size) { ev.preventDefault(); ev.returnValue = ''; }
 });
+
+/* ── 代理池质量（T04）：概览、选择、批量、抽屉、设置、元数据、CSV ────
+   质量概览与旧代理配置（proxyData）分立存放：检测只提供证据，不改账号、
+   绑定或路由。轮询只重绘只读区，不碰抽屉、设置表单与正在编辑的输入。 */
+const PQ_MODE_LABEL = { quick: '快速', standard: '综合', deep: '深度' };
+const PQ_VERDICT_LABEL = { all_passed: '全部通过', partial: '部分成功', none_passed: '全部失败', inconclusive: '暂不评级', source_error: '检测源异常' };
+const PQ_STATE_LABEL = { queued: '排队', running: '运行中', canceling: '正在取消', completed: '完成', canceled: '已取消', interrupted: '已中断', failed: '失败', skipped: '已跳过', stale: '已过期', error: '错误' };
+const PQ_DL_LABEL = { ok: '成功', timeout: '超时', error: '失败', canceled: '已取消', skipped: '未测', speed_queue_timeout: '等名额超时', queued: '排队',
+  disabled: '仅采样', limited: '受限，仅下界', too_fast: '用时过短', length_mismatch: '长度不符', short_body: '提前断流',
+  extra_bytes: '超出长度', encoding: '编码不符', read_error: '读取失败', admit_denied: '未获准下载' };
+const PQ_STATUS_TEXT = {
+  all_passed: ['ok', '全部成功'], partial: ['warn', '部分成功'], none_passed: ['bad', '全部失败'],
+  inconclusive: ['warn', '暂不评级'], source_error: ['bad', '检测源异常'], untested: ['mute', '未检测'],
+  stale: ['mute', '已过期'], disabled: ['mute', '停用'],
+};
+const PQ_GRADE_CLASS = { A: 'a', B: 'b', C: 'c', D: 'd', E: 'e', F: 'f' };
+const PQ_STALE_MS = 15 * 60 * 1000;
+const PQ_PART_MAX = { success: 40, latency: 25, stability: 15, speed: 20 };
+const PQ_PART_NAME = { success: '成功率', latency: '延迟', stability: '稳定性', speed: '下载' };
+
+function pqCaps() { return (qualityData && qualityData.capabilities) || {}; }
+function pqEnabled() { return !!pqCaps().enabled; }
+function pqSummaryOf(id) { return (qualityData && qualityData.slot_summaries && qualityData.slot_summaries[id]) || null; }
+function pqIsNum(v) { return v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)); }
+function pqR(v) { return Math.round(Number(v)); }
+function pqTimeText(iso) { const ms = parseAPITime(iso); return ms ? fmtLocalDateTime(ms) : '—'; }
+function pqErrorText(e) {
+  const m = {
+    quality_disabled: '质量检测未启用：未配置检测节点',
+    domestic_schedule_limit: '国内站只允许每小时或更低频率的快速抽检，下载请手动发起',
+    unavailable: '质量检测已暂停，请检查服务和独立存储',
+    budget_unavailable: '预算账本异常，已停止准入。请检查独立存储，不要删除账本。',
+    budget_insufficient: '今日额度不足，请缩小检测范围或改用快速检测',
+    quality_unavailable: '质量检测暂不可用：检测服务未就绪',
+    quality_not_configured: '质量检测未配置：请先在服务端登记检测节点',
+    quality_conflict: '设置或元数据版本已变化，请重新载入后再试',
+    preview_expired: '预览已过期，请重新预览',
+    operation_conflict: '同一操作编号被用于不同内容，请重新提交',
+  };
+  return m[e && e.code] || proxyErrorText(e) || (e && e.message) || '操作失败';
+}
+function pqDisabledReason() {
+  if (qualityData && qualityData.capabilities && qualityData.capabilities.enabled === false) return '质量检测未启用：节点或服务未就绪；代理编辑、绑定与旧连通诊断仍照常可用。';
+  if (!qualityData) return qualityError || '质量概览尚未载入（原代理管理与原连通诊断仍可用）。';
+  return '';
+}
+
+/* —— 报告取值 —— */
+function pqLatencyMedian(r) { const l = r && r.latency_ms; return l && pqIsNum(l.median) ? Number(l.median) : null; }
+function pqLatencyMAD(r) { const l = r && r.latency_ms; return l && pqIsNum(l.mad) ? Number(l.mad) : null; }
+function pqSpeed(r) { const d = r && r.download; return d && d.state === 'ok' && pqIsNum(d.mbps) ? Number(d.mbps) : null; }
+function pqScoreOf(r) { const q = r && r.quality; return q && pqIsNum(q.score) ? Number(q.score) : null; }
+function pqGradeOf(r) { const q = r && r.quality; return q && q.grade ? String(q.grade) : ''; }
+function pqSuccessOf(r) { return r && pqIsNum(r.success) ? Number(r.success) : null; }
+function pqAttemptedOf(r) { if (!r) return null; if (pqIsNum(r.attempted)) return Number(r.attempted); if (pqIsNum(r.planned)) return Number(r.planned); return null; }
+function pqScoreText(r) { const q = r && r.quality; if (!q || q.score == null) return '未评级'; return String(q.grade || '') + ' ' + q.score; }
+
+function pqLatencyText(r) {
+  const med = pqLatencyMedian(r), mad = pqLatencyMAD(r);
+  if (med == null) return '—';
+  return pqR(med) + (mad != null ? ' · ' + pqR(mad) + ' ms' : ' ms');
+}
+function pqDownloadText(r) {
+  const d = (r && r.download) || {};
+  const mbps = pqSpeed(r);
+  if (mbps != null) return Number(mbps).toFixed(2) + ' Mbps';
+  return PQ_DL_LABEL[d.state] || d.state || '—';
+}
+function pqSuccessText(r) {
+  const s = pqSuccessOf(r), a = pqAttemptedOf(r);
+  if (s == null) return '—';
+  return s + '/' + (a == null ? '?' : a);
+}
+function pqSuccessRate(r) {
+  const n = pqAttemptedOf(r), ok = pqSuccessOf(r);
+  return n > 0 && ok != null ? 100 * ok / n : null;
+}
+function pqExitSummary(r) {
+  const exits = (r && r.exits) || [];
+  if (!exits.length) return { main: '—', sub: '' };
+  const ips = new Set(exits.map(e => e && e.ip).filter(Boolean));
+  const first = exits[0] || {};
+  const place = [first.country_code || first.country, first.city].filter(Boolean).join(' · ') || first.location_hint || '';
+  return { main: ips.size > 1 ? ips.size + ' 个 IP' : (first.ip || '—'), sub: place };
+}
+function pqBusinessText(b) {
+  if (!b) return '暂无业务样本';
+  let s = Number(b.total) > 0 ? (b.success || 0) + '/' + b.total : '暂无业务样本';
+  if (b.incomplete) s += ' · 覆盖不全';
+  if (b.canceled) s += ' · 取消 ' + b.canceled;
+  if (b.unknown) s += ' · 未知 ' + b.unknown;
+  return s;
+}
+
+/* —— 状态 —— */
+function pqSlotStatus(slot, sm, now) {
+  if (slot && slot.enabled === false) return 'disabled';
+  const r = sm && sm.latest;
+  if (!r) return 'untested';
+  if (r.generation != null && slot && slot.transport_generation != null && Number(r.generation) !== Number(slot.transport_generation)) return 'stale';
+  const at = parseAPITime(r.finished_at || r.started_at);
+  if (at && (now == null ? Date.now() : now) - at > PQ_STALE_MS) return 'stale';
+  const v = r.verdict || '';
+  if (v === 'all_passed' || v === 'partial' || v === 'none_passed' || v === 'inconclusive' || v === 'source_error') return v;
+  return 'inconclusive';
+}
+function pqCurrentSummary(sm, slot) {
+  if (!sm) return sm;
+  if (sm.generation != null && slot && Number(sm.generation) !== Number(slot.transport_generation)) return {metadata: sm.metadata};
+  const a = sm.last_attempt, r = sm.latest;
+  if (!a && !r && sm.quick && sm.quick.node_id === 'cn-baidu-v1') return Object.assign({}, sm, {latest:sm.quick});
+  if (a && !r) return Object.assign({}, sm, {latest:a});
+  return sm;
+}
+function pqLastAttemptTag(sm) {
+  const a = sm.last_attempt, r = sm.latest;
+  const q = sm.quick;
+  const recent = q && q.node_id === 'cn-baidu-v1' && r && q.run_seq > r.run_seq
+    ? '<span class="tag">' + esc(pqQuickText(sm)) + '（主列为完整检测）</span>' : '';
+  if (!a || !r || a.run_seq <= r.run_seq) return recent;
+  const state = a.verdict === 'source_error' ? PQ_VERDICT_LABEL.source_error :
+    (a.state === 'completed' ? '样本不足' : PQ_STATE_LABEL[a.state] || '未完成');
+  return recent + '<span class="tag warn">最近尝试：' + esc(state) + '，下列为上次完整结果</span>';
+}
+function pqRows() {
+  const list = (proxyData && proxyData.slots) || [];
+  const now = Date.now();
+  return list.map(slot => {
+    const sm = pqCurrentSummary(pqSummaryOf(slot.id),slot);
+    return { slot, sm, status: pqSlotStatus(slot, sm, now) };
+  });
+}
+function pqRowMatch(row, f) {
+  const sm = row.sm || {}, meta = sm.metadata || {}, latest = sm.latest || {};
+  const q = String(f.q || '').trim().toLowerCase();
+  if (q) {
+    const hay = [row.slot.id, row.slot.name, row.slot.host, row.slot.scheme, meta.group,
+      (meta.tags || []).join(' '), (latest.exits || []).map(e => e && e.ip).join(' ')].join(' ').toLowerCase();
+    if (!hay.includes(q)) return false;
+  }
+  if (f.status && row.status !== f.status) return false;
+  if (f.grade) {
+    const g = pqGradeOf(latest) || 'none';
+    if (g !== f.grade) return false;
+  }
+  if (f.group && String(meta.group || '') !== f.group) return false;
+  return true;
+}
+function pqSortValue(row, key) {
+  const r = row.sm && row.sm.latest;
+  if (key === 'latency') return pqLatencyMedian(r);
+  if (key === 'speed') return pqSpeed(r);
+  if (key === 'success') return pqSuccessRate(r);
+  if (key === 'score') return pqScoreOf(r);
+  if (key === 'name') return String(row.slot.name || row.slot.id || '').toLowerCase();
+  return null;
+}
+function pqSortRows(rows, key, dir) {
+  if (!key || key === 'default') return rows.slice();
+  const d = dir === -1 ? -1 : 1;
+  return rows.slice().sort((a, b) => {
+    const va = pqSortValue(a, key), vb = pqSortValue(b, key);
+    const ma = va == null || Number.isNaN(va), mb = vb == null || Number.isNaN(vb);
+    if (ma && mb) return String(a.slot.id).localeCompare(String(b.slot.id));
+    if (ma) return 1;
+    if (mb) return -1;
+    if (va < vb) return -d;
+    if (va > vb) return d;
+    return String(a.slot.id).localeCompare(String(b.slot.id));
+  });
+}
+function pqVisibleRows() {
+  return pqSortRows(pqRows().filter(row => pqRowMatch(row, qualityFilter)), qualityFilter.sort, qualityFilter.dir || 1);
+}
+
+/* —— 概览摘要 —— */
+function pqCounts(rows) {
+  const c = { total: rows.length, enabled: 0, all_passed: 0, partial: 0, none_passed: 0, inconclusive: 0, source_error: 0, untested: 0, stale: 0, disabled: 0 };
+  for (const row of rows) {
+    if (row.slot.enabled !== false) c.enabled++;
+    if (c[row.status] !== undefined) c[row.status]++;
+  }
+  return c;
+}
+function pqSummaryHTML() {
+  const all = pqRows(), rows = pqVisibleRows(), c = pqCounts(rows);
+  const enabledAll = all.filter(r => r.slot.enabled !== false).length;
+  const other = c.inconclusive + c.source_error + c.untested + c.stale;
+  const observed = new Set(), ips = new Set();
+  for (const row of rows) {
+    if (!['all_passed','partial','none_passed'].includes(row.status)) continue;
+    for (const ex of (row.sm && row.sm.latest && row.sm.latest.exits || [])) {
+      if (ex.ip) { ips.add(ex.ip); observed.add(row.slot.id); }
+    }
+  }
+  const filtered = !!(String(qualityFilter.q || '').trim() || qualityFilter.status || qualityFilter.grade || qualityFilter.group);
+  let h = '<span class="pq-s"><i>已启用</i> <b>' + enabledAll + '/' + all.length + '</b></span>' +
+    '<span class="pq-s"><i>全部成功</i> <b class="ok">' + c.all_passed + '</b></span>' +
+    '<span class="pq-s"><i>部分成功</i> <b class="warn">' + c.partial + '</b></span>' +
+    '<span class="pq-s"><i>全部失败</i> <b class="bad">' + c.none_passed + '</b></span>' +
+    '<span class="pq-s"><i>其余</i> <b>' + other + '</b></span>' +
+    '<span class="pq-s"><i>独立出口</i> <b>' + ips.size + '</b> / 已观测 <b>' + observed.size + '</b> 槽</span>';
+  if (filtered) h += '<span class="pq-s pq-sf">筛选 <b>' + rows.length + '</b> / 全部 <b>' + all.length + '</b></span>';
+  return h;
+}
+function renderQualitySummary() {
+  const el = $('pqSummary');
+  if (!el) return;
+  if (!qualityData) {
+    el.innerHTML = '<span class="hint">' + esc(pqDisabledReason()) + '</span>';
+    return;
+  }
+  el.innerHTML = pqSummaryHTML();
+}
+function pqFillGroupOptions() {
+  const sel = $('pqGroupFilter');
+  if (!sel) return;
+  const groups = new Set();
+  const sums = (qualityData && qualityData.slot_summaries) || {};
+  for (const id of Object.keys(sums)) {
+    const g = sums[id] && sums[id].metadata && sums[id].metadata.group;
+    if (g) groups.add(g);
+  }
+  const cur = qualityFilter.group || '';
+  sel.innerHTML = '<option value="">全部分组</option>' + [...groups].sort().map(g =>
+    '<option value="' + esc(g) + '"' + (g === cur ? ' selected' : '') + '>' + esc(g) + '</option>').join('');
+}
+function renderQualityMonitorInfo() {
+  const nodes = (qualityData && qualityData.nodes) || [];
+  const nEl = $('pqNodes'), bEl = $('pqBudget');
+  if (nEl) nEl.innerHTML = nodes.length ? nodes.map(n => '<span class="tag mute">' + esc(n.id) + (n.region ? ' · ' + esc(n.region) : '') + '</span>').join(' ') : '<span class="hint">未登记检测节点</span>';
+  if (bEl) {
+    const b = (qualityData && qualityData.budget) || {};
+    bEl.textContent = '今日剩余：' + (pqIsNum(b.remaining_bytes) ? (Number(b.remaining_bytes) / 1048576).toFixed(1) + ' MiB' : '—') + ' 下载 · ' + (pqIsNum(b.remaining_echoes) ? b.remaining_echoes : '—') + (pqCaps().domestic ? ' 次轻量请求' : ' 次回显') +
+      (pqEnabled() ? ' · 已占用 ' + ((b.used_bytes || 0) / 1048576).toFixed(1) + ' MiB · 预留 ' + ((b.reserved_bytes || 0) / 1048576).toFixed(1) +
+        ' MiB · 实收 ' + (b.actual_bytes || 0) + ' 字节' + (b.reset_at ? ' · 本地 ' + pqTimeText(b.reset_at) + ' 重置' : '') : '');
+  }
+}
+function renderQualityAll() {
+  renderProxySlots();
+  renderQualityAlerts();
+  renderQualityJob();
+  renderQualityMonitorInfo();
+  pqFillGroupOptions();
+  const dis = $('pqDisabled');
+  if (dis) {
+    const reason = qualityData ? pqDisabledReason() : (qualityError || '');
+    dis.hidden = !reason;
+    dis.textContent = reason;
+  }
+  const asof = $('pqAsOf');
+  if (asof) asof.textContent = qualityData && qualityData.as_of ? '数据截至 ' + pqTimeText(qualityData.as_of) : '';
+  renderQualitySelection();
+}
+
+/* —— 列表：表格 + 卡片（同一数据，两套 DOM，CSS 按屏宽切换）—— */
+function pqGradeHTML(r) {
+  const q = r && r.quality;
+  const verdict = r ? (PQ_VERDICT_LABEL[r.verdict] || r.verdict || '') : '';
+  if (!q || !q.grade) return '<span class="pq-mute">未评级</span>' + (verdict ? '<div class="hint">' + esc(verdict) + '</div>' : '');
+  return '<span class="pq-grade pq-g-' + (PQ_GRADE_CLASS[q.grade] || '') + '">' + esc(q.grade) + '</span> <b class="pq-score">' + (q.score != null ? esc(q.score) : '—') + '</b>' +
+    (verdict ? '<div class="hint">' + esc(verdict) + '</div>' : '');
+}
+function pqMetricLatencyHTML(r) {
+  const med = pqLatencyMedian(r), mad = pqLatencyMAD(r);
+  if (med == null) return '<span class="pq-mute">—</span>';
+  return '<span class="pq-big">' + pqR(med) + '<i> ms</i></span>' + (mad != null ? '<span class="pq-sub">± ' + pqR(mad) + ' ms</span>' : '');
+}
+function pqMetricDownloadHTML(r) {
+  const d = (r && r.download) || {}, mbps = pqSpeed(r);
+  if (mbps != null) return '<span class="pq-big">' + Number(mbps).toFixed(2) + '<i> Mbps</i></span>' + (pqIsNum(d.elapsed_ms) ? '<span class="pq-sub">' + pqR(d.elapsed_ms) + ' ms</span>' : '');
+  return '<span class="pq-mute">' + esc(PQ_DL_LABEL[d.state] || d.state || '—') + '</span>';
+}
+function pqMetricSuccessHTML(r) {
+  const s = pqSuccessOf(r), a = pqAttemptedOf(r);
+  if (s == null) return '<span class="pq-mute">—</span>';
+  return '<span class="pq-big">' + s + '/' + (a == null ? '?' : a) + '</span>';
+}
+function pqSlotActionsHTML(slot) {
+  const id = esc(slot.id);
+  const enabled = slot.enabled !== false;
+  const qbtn = '<button class="xs" type="button" data-p="quality" data-id="' + id + '"' + (pqEnabled() && enabled ? '' : ' disabled') + '>' + (pqCaps().domestic ? '完整检测' : '检测') + '</button>';
+  return '<div class="pq-acts">' + qbtn +
+    '<button class="xs" type="button" data-p="detail" data-id="' + id + '">详情</button>' +
+    '<details class="pq-more"><summary aria-label="更多操作" title="更多操作">⋯</summary><div class="pq-menu">' +
+    '<button class="xs" type="button" data-p="edit" data-id="' + id + '">编辑</button>' +
+    '<button class="xs" type="button" data-p="quick" data-id="' + id + '"' + (pqEnabled() && enabled ? '' : ' disabled') + '>快速检测</button>' +
+    '<button class="xs" type="button" data-p="probe" data-id="' + id + '"' + (!enabled ? ' disabled' : '') + '>原连通诊断</button>' +
+    '<button class="xs" type="button" data-p="toggle" data-id="' + id + '">' + (enabled ? '停用' : '启用') + '</button>' +
+    '<button class="xs danger" type="button" data-p="delete" data-id="' + id + '">删除</button>' +
+    '</div></details></div>';
+}
+function pqSlotRowHTML(row) {
+  const slot = row.slot, sm = row.sm || {}, meta = sm.metadata || {}, r = sm.latest || null;
+  const st = PQ_STATUS_TEXT[row.status] || PQ_STATUS_TEXT.untested;
+  const exit = pqExitSummary(r);
+  const checked = qualitySelected.has(slot.id) ? ' checked' : '';
+  const tags = (meta.tags || []).map(t => '<span class="tag mute">' + esc(t) + '</span>').join(' ');
+  const group = meta.group ? '<span class="tag">' + esc(meta.group) + '</span>' : '';
+  const speed = slot.speed_tier === 'high' ? '<span class="tag ok">高速</span>' : slot.speed_tier === 'low' ? '<span class="tag mute">低速</span>' : '';
+  return '<tr class="pq-row' + (slot.enabled === false ? ' off' : '') + '" data-pqid="' + esc(slot.id) + '">' +
+    '<td class="pq-ck"><input type="checkbox" data-pqselect="' + esc(slot.id) + '" aria-label="选择 ' + esc(slot.name || slot.id) + '"' + checked + '></td>' +
+    '<td class="pq-line"><div class="pq-name"><button type="button" class="pq-link" data-p="detail" data-id="' + esc(slot.id) + '">' + esc(slot.name || slot.id) + '</button>' +
+    '<span class="tag ' + (slot.enabled === false ? 'mute' : 'ok') + '">' + (slot.enabled === false ? '停用' : '启用') + '</span>' + speed +
+    '<span class="tag ' + st[0] + '">' + st[1] + '</span>' + pqLastAttemptTag(sm) + '</div>' +
+    '<div class="hint">' + esc(slot.scheme || 'http') + '://' + esc(slot.host || '') + ':' + esc(slot.port || '') + ' · 代际 ' + esc(slot.transport_generation) +
+    ' · ' + esc(slot.binding_count == null ? 0 : slot.binding_count) + ' 个绑定' + (group ? ' · ' + group : '') + (tags ? ' ' + tags : '') + '</div></td>' +
+    '<td class="pq-exit"><div class="pq-exit-main">' + esc(exit.main) + '</div><div class="hint">' + esc(exit.sub) + '</div></td>' +
+    '<td class="pq-mcell">' + pqMetricLatencyHTML(r) + '</td>' +
+    '<td class="pq-mcell">' + pqMetricDownloadHTML(r) + '</td>' +
+    '<td class="pq-mcell">' + pqMetricSuccessHTML(r) + '<div class="hint">业务 ' + esc(pqBusinessText(sm.business)) + '</div></td>' +
+    '<td class="pq-qcell">' + pqGradeHTML(r) + '</td>' +
+    '<td class="c-acts">' + pqSlotActionsHTML(slot) + '</td></tr>';
+}
+function pqTableHTML(rows) {
+  return '<div class="pq-table-wrap"><table class="acc pq-table"><thead><tr>' +
+    '<th class="pq-ck"><input type="checkbox" data-pqall="1" aria-label="选择当前筛选全部可测槽"></th>' +
+    '<th><button type="button" class="pq-sortbtn" data-pqsort="name">线路 / 绑定</button></th>' +
+    '<th>出口 / 地区</th>' +
+    '<th><button type="button" class="pq-sortbtn" data-pqsort="latency">延迟 · 波动</button></th>' +
+    '<th><button type="button" class="pq-sortbtn" data-pqsort="speed">下载</button></th>' +
+    '<th><button type="button" class="pq-sortbtn" data-pqsort="success">成功率</button></th>' +
+    '<th><button type="button" class="pq-sortbtn" data-pqsort="score">质量</button></th>' +
+    '<th class="c-acts">操作</th></tr></thead><tbody>' + rows.map(pqSlotRowHTML).join('') + '</tbody></table></div>';
+}
+function pqCardHTML(row) {
+  const slot = row.slot, sm = row.sm || {}, meta = sm.metadata || {}, r = sm.latest || null;
+  const st = PQ_STATUS_TEXT[row.status] || PQ_STATUS_TEXT.untested;
+  const exit = pqExitSummary(r);
+  const checked = qualitySelected.has(slot.id) ? ' checked' : '';
+  const med = pqLatencyMedian(r), mad = pqLatencyMAD(r), mbps = pqSpeed(r);
+  return '<article class="pq-card' + (slot.enabled === false ? ' off' : '') + '" data-pqid="' + esc(slot.id) + '">' +
+    '<header><input type="checkbox" data-pqselect="' + esc(slot.id) + '" aria-label="选择 ' + esc(slot.name || slot.id) + '"' + checked + '>' +
+    '<button type="button" class="pq-link" data-p="detail" data-id="' + esc(slot.id) + '">' + esc(slot.name || slot.id) + '</button>' +
+    '<span class="tag ' + st[0] + '">' + st[1] + '</span><span class="grow"></span>' + pqGradeHTML(r) + '</header>' + pqLastAttemptTag(sm) +
+    '<div class="pq-card-m4">' +
+    '<div><span class="k">延迟</span><b>' + (med == null ? '—' : pqR(med) + ' ms') + '</b><span class="s">' + (mad != null ? '± ' + pqR(mad) : '') + '</span></div>' +
+    '<div><span class="k">下载</span><b>' + (mbps == null ? '—' : Number(mbps).toFixed(2)) + '</b><span class="s">' + (mbps == null ? esc(PQ_DL_LABEL[(r && r.download && r.download.state) || ''] || '—') : 'Mbps') + '</span></div>' +
+    '<div><span class="k">成功率</span><b>' + esc(pqSuccessText(r)) + '</b><span class="s">' + esc('业务 ' + pqBusinessText(sm.business)) + '</span></div>' +
+    '<div><span class="k">出口</span><b>' + esc(exit.main) + '</b><span class="s">' + esc(exit.sub) + '</span></div>' +
+    '</div>' +
+    '<div class="hint pq-card-exit">' + esc(slot.scheme || 'http') + '://' + esc(slot.host || '') + ':' + esc(slot.port || '') + ' · 代际 ' + esc(slot.transport_generation) + ' · ' + esc(slot.binding_count == null ? 0 : slot.binding_count) + ' 个绑定' +
+    (meta.group ? ' · ' + esc(meta.group) : '') + ((meta.tags || []).length ? ' · ' + esc((meta.tags || []).join(' ')) : '') + '</div>' +
+    '<footer>' + pqSlotActionsHTML(slot) + '</footer></article>';
+}
+function pqCardsHTML(rows) { return '<div class="pq-cards">' + rows.map(pqCardHTML).join('') + '</div>'; }
+function pqFocusSnapshot() {
+  const a = document.activeElement;
+  if (!a || !a.dataset) return null;
+  if (a.dataset.pqselect) return { kind: 'select', id: a.dataset.pqselect };
+  if (a.dataset.p) return { kind: 'p', p: a.dataset.p, id: a.dataset.id };
+  if (a.id) return { kind: 'id', id: a.id };
+  return null;
+}
+function pqFocusRestore(snap) {
+  if (!snap || typeof document.querySelector !== 'function') return;
+  let el = null;
+  try {
+    if (snap.kind === 'select') el = document.querySelector('[data-pqselect="' + snap.id + '"]');
+    else if (snap.kind === 'p') el = document.querySelector('button[data-p="' + snap.p + '"][data-id="' + snap.id + '"]');
+    else el = document.getElementById(snap.id);
+  } catch (e) { el = null; }
+  if (el && typeof el.focus === 'function') el.focus();
+}
+function pqPageRows(rows) {
+  const pages = Math.max(1, Math.ceil(rows.length / qualityPageSize));
+  qualityPage = Math.max(1, Math.min(pages, qualityPage));
+  return rows.slice((qualityPage-1)*qualityPageSize, qualityPage*qualityPageSize);
+}
+function renderProxySlots() {
+  renderQualitySummary();
+  const focusSnap = pqFocusSnapshot();
+  const host = $('proxySlots');
+  if (!host) return;
+  if (!proxyData) { host.innerHTML = '<div class="empty">正在载入代理配置…</div>'; return; }
+  const slots = proxyData.slots || [];
+  $('pqPager').hidden = true;
+  if (!slots.length) {
+    host.className = 'pq-hosts';
+    host.innerHTML = '<div class="empty"><div class="big">暂无代理槽</div>添加 HTTP / HTTPS / SOCKS5 代理后，再为账号固定绑定。</div>';
+    renderQualitySelection();
+    return;
+  }
+  const rows = pqVisibleRows();
+  if (!rows.length) {
+    host.className = 'pq-hosts';
+    host.innerHTML = '<div class="empty">当前筛选没有匹配的代理槽。 <button class="xs" type="button" data-pqreset="1">清除筛选</button></div>';
+    renderQualitySelection();
+    return;
+  }
+  host.className = 'pq-hosts' + (qualityLayout === 'card' ? ' pq-layout-card' : qualityLayout === 'table' ? ' pq-layout-table' : '');
+  const pageRows = pqPageRows(rows);
+  const pages = Math.ceil(rows.length / qualityPageSize);
+  $('pqPager').hidden = rows.length <= 25;
+  $('pqPageLabel').textContent = qualityPage + ' / ' + pages + ' · 共 ' + rows.length + ' 条';
+  $('pqPrev').disabled = qualityPage === 1;
+  $('pqNext').disabled = qualityPage === pages;
+  host.innerHTML = pqTableHTML(pageRows) + pqCardsHTML(pageRows);
+  renderQualitySelection();
+  pqFocusRestore(focusSnap);
+}
+
+/* —— 选择与预算 —— */
+function pqGenerationOf(slot, sm) {
+  const g = slot && slot.transport_generation != null ? slot.transport_generation : (sm && sm.generation);
+  return g == null ? NaN : Number(g);
+}
+function pqSelectionIds() {
+  const rows = pqRows();
+  if (qualitySelected.size) return rows.filter(row => qualitySelected.has(row.slot.id) && row.slot.enabled !== false);
+  return pqVisibleRows().filter(row => row.slot.enabled !== false);
+}
+function pqClearBulkPreview() { qualityBulkPreview = null; renderQualityBulkPreview(); }
+function pqToggleSelect(id, on) {
+  qualityWholePool = false;
+  pqClearBulkPreview();
+  if (on === undefined) on = !qualitySelected.has(id);
+  if (on) qualitySelected.add(id); else qualitySelected.delete(id);
+  renderQualitySelection();
+}
+function pqClearSelection() {
+  qualityWholePool = false;
+  pqClearBulkPreview();
+  qualitySelected.clear();
+  renderProxySlots();
+}
+function pqSelectAllVisible(on) {
+  pqClearBulkPreview();
+  qualityWholePool = false;
+  const rows = pqPageRows(pqVisibleRows());
+  for (const row of rows) {
+    if (on) qualitySelected.add(row.slot.id); else qualitySelected.delete(row.slot.id);
+  }
+  renderProxySlots();
+}
+function pqPlanDownloadMiB(mode, count) {
+  if (pqCaps().download === false) return 0;
+  const per = mode === 'quick' ? 0 : mode === 'deep' ? 8 : 2;
+  return per * count;
+}
+function renderQualitySelection() {
+  const note = $('pqSelNote');
+  const budget = $('pqBudgetNote');
+  const btn = $('pqRunBtn');
+  if (!note || !budget || !btn) return;
+  const all = pqRows();
+  const picked = pqSelectionIds();
+  const selSize = qualitySelected.size;
+  $('pqCompareSlots').hidden = !pqEnabled() || selSize < 2 || selSize > 4;
+  const visible = pqVisibleRows();
+  const page = pqPageRows(visible);
+  const selectedHere = page.filter(r => qualitySelected.has(r.slot.id)).length;
+  $('pqSelectAll').checked = !!page.length && selectedHere === page.length;
+  $('pqSelectAll').indeterminate = !!selectedHere && selectedHere < page.length;
+  const hidden = selSize - selectedHere;
+  const domestic = pqCaps().domestic === true;
+  const picker = $('pqMode');
+  if (picker && picker.options) {
+    for (const opt of picker.options) {
+      if (opt.value === 'deep') opt.hidden = opt.disabled = domestic;
+      if (opt.value === 'standard') opt.textContent = domestic ? '完整' : '综合';
+    }
+    if (domestic && (!picker.dataset.cnReady || picker.value === 'deep')) picker.value = 'quick';
+    picker.dataset.cnReady = domestic ? '1' : '';
+  }
+  const mode = (picker && picker.value) || 'standard';
+  const label = domestic && mode === 'standard' ? '完整' : PQ_MODE_LABEL[mode] || mode;
+  const n = picked.length;
+  note.textContent = selSize
+    ? '已选 ' + selSize + ' 条' + (hidden ? ' · 含隐藏 ' + hidden + ' 条' : '') + (n === 0 ? ' · 均不可测' : '')
+    : '未选择 · 将提交当前筛选 ' + n + ' 条可测槽';
+  budget.textContent = n ? '预算 ' + label + ' ' + n + ' 条 · 测速正文 ≤ ' + pqPlanDownloadMiB(mode, n) + ' MiB' : '';
+  if (domestic && n) budget.textContent += ' · 每条百度 5 次，IPIP 查出口 1 次' + (pqPlanDownloadMiB(mode,n) ? '，腾讯云下载 2 MiB' : '');
+  const deepMissing = mode === 'deep' && !pqCaps().deep;
+  if (deepMissing) budget.textContent = '深度检测需要三个地区的节点';
+  else if (mode !== 'quick' && pqCaps().download === false) budget.textContent += ' · 仅采样，不评级';
+  btn.disabled = qualitySubmitting || pqJobActive(qualityJob) || !pqEnabled() || n === 0 || deepMissing || n > 500;
+  btn.textContent = '一键' + label + '检测';
+  $('pqMobileText').textContent = (selSize ? '已选 ' + selSize + (hidden ? '（隐藏 ' + hidden + '）' : '') : '筛选范围') + ' · ' + (budget.textContent || '无可测槽');
+  $('pqMobileBtn').textContent = btn.textContent;
+  $('pqMobileBtn').disabled = btn.disabled;
+}
+function pqSortBy(key) {
+  if (qualityFilter.sort === key) qualityFilter.dir = (qualityFilter.dir || 1) === 1 ? -1 : 1;
+  else { qualityFilter.sort = key; qualityFilter.dir = 1; }
+  renderProxySlots();
+}
+
+/* —— 任务：创建、轮询、取消、恢复 —— */
+function pqJobActive(j) { const s = typeof j === 'string' ? j : (j && j.state); return s === 'queued' || s === 'running' || s === 'canceling'; }
+function pqJobNormalize(j) {
+  return {
+    job_id: String(j.job_id || ''), state: j.state || 'queued', mode: j.mode || '',
+    total: Number(j.total || 0), completed: Number(j.completed || 0), failed: Number(j.failed || 0),
+    skipped: Number(j.skipped || 0), canceled: Number(j.canceled || 0), running: Number(j.running || 0),
+    queued: Number(j.queued || 0), cursor: j.cursor == null ? null : j.cursor,
+    items: Array.isArray(j.items) ? j.items.slice() : [],
+  };
+}
+function pqJobMerge(job, inc) {
+  const next = Object.assign({}, job);
+  if (inc.reset === true) next.items = [];
+  for (const k of ['state', 'mode', 'total', 'completed', 'failed', 'skipped', 'canceled', 'running', 'queued']) {
+    if (inc[k] != null) next[k] = typeof next[k] === 'number' ? Number(inc[k]) : inc[k];
+  }
+  if (inc.cursor != null) next.cursor = inc.cursor;
+  if (Array.isArray(inc.items)) {
+    const map = new Map((next.items || []).map(it => [it.id, it]));
+    for (const it of inc.items) {
+      if (!it || !it.id) continue;
+      map.set(it.id, Object.assign({}, map.get(it.id) || {}, it));
+    }
+    next.items = [...map.values()];
+  }
+  return next;
+}
+function pqScheduleJobPoll(delay) {
+  if (qualityJobTimer) { clearTimeout(qualityJobTimer); qualityJobTimer = null; }
+  qualityJobTimer = setTimeout(pqPollJob, delay);
+}
+function renderQualityJob() {
+  const bar = $('pqJobBar'), text = $('pqJobText'), cancel = $('pqJobCancel');
+  if (!bar) return;
+  renderQualitySelection();
+  if (!qualityJob) { bar.hidden = true; return; }
+  bar.hidden = false;
+  const j = qualityJob;
+  if (text) text.innerHTML = '本批 <b>' + (j.completed+j.failed+j.canceled+j.skipped) + '/' + j.total + '</b> 已结束 · 已生成报告 ' + j.completed +
+    ' · 失败 ' + j.failed + ' · 跳过 ' + j.skipped + ' · 取消 ' + j.canceled + ' · 运行 ' + j.running + ' · 排队 ' + j.queued +
+    ' <span class="hint">' + esc(PQ_MODE_LABEL[j.mode] || j.mode || '') + ' · ' + esc(PQ_STATE_LABEL[j.state] || j.state || '') + '</span>';
+  if (cancel) cancel.hidden = !pqJobActive(j.state);
+  const retry = $('pqJobRetry');
+  if (retry) retry.hidden = pqJobActive(j.state) || !pqFailedTargets(j).length;
+}
+function pqFailedTargets(job) {
+  const rows = new Map(pqRows().map(r => [r.slot.id, r.slot]));
+  return (job.items || []).filter(it => {
+    const slot = rows.get(it.id), r = it.summary;
+    if (!slot || !slot.enabled || slot.transport_generation !== it.generation) return false;
+    return ['failed','error'].includes(it.state) || (it.state === 'completed' && r &&
+      (r.verdict !== 'all_passed' || (r.download && !['ok','disabled','limited','too_fast'].includes(r.download.state))));
+  }).map(it => ({id:it.id, generation:it.generation}));
+}
+async function pqRetryFailed() {
+  if (!qualityJob || pqJobActive(qualityJob.state) || !pqEnabled()) return;
+  const targets = pqFailedTargets(qualityJob), mode = qualityJob.mode;
+  if (targets.length && confirm('只重测 ' + targets.length + ' 条本批失败且代际未变的线路？下载正文最多 ' + pqPlanDownloadMiB(mode, targets.length) + ' MiB。')) await pqSubmitJob(mode,targets);
+}
+async function pqPollJob() {
+  if (!qualityJob || !qualityJob.job_id || !pqJobActive(qualityJob.state)) return;
+  const epoch = qualityJobEpoch;
+  let url = 'proxy-quality/jobs/' + encodeURIComponent(qualityJob.job_id);
+  if (qualityJob.cursor != null && qualityJob.cursor !== '') url += '?after=' + encodeURIComponent(qualityJob.cursor);
+  try {
+    const r = await api(url);
+    if (epoch !== qualityJobEpoch || !qualityJob) return;
+    qualityJobBackoff = 0;
+    qualityJob = pqJobMerge(qualityJob, r || {});
+    renderQualityJob();
+    if (pqJobActive(qualityJob.state)) {
+      if ((r.items || []).some(it => it.report_id)) loadQuality(true);
+      pqScheduleJobPoll(2000);
+    } else {
+      const j = qualityJob;
+      toast('检测批次' + (PQ_STATE_LABEL[j.state] || j.state) + '：' + j.completed + '/' + j.total + ' 已生成报告', j.state === 'completed' ? 'ok' : 'err');
+      loadQuality(true);
+    }
+  } catch (e) {
+    if (epoch !== qualityJobEpoch) return;
+    if ([401,403,404].includes(e.status)) {
+      qualityJob = null; qualityJobEpoch++; renderQualityJob(); loadQuality(true); return;
+    }
+    const seq = [4000, 8000, 16000, 30000];
+    qualityJobBackoff = Math.min(qualityJobBackoff + 1, seq.length);
+    const text = $('pqJobText');
+    if (text) text.textContent = '任务查询失败：' + pqErrorText(e) + '（' + Math.round(seq[qualityJobBackoff - 1] / 1000) + ' 秒后重试）';
+    pqScheduleJobPoll(seq[qualityJobBackoff - 1]);
+  }
+}
+async function pqCancelJob() {
+  if (!qualityJob || !pqJobActive(qualityJob.state)) return;
+  try {
+    const r = await api('proxy-quality/jobs/' + encodeURIComponent(qualityJob.job_id) + '/cancel', { method: 'POST', body: '{}' });
+    if (qualityJob) {
+      if (r && r.state) qualityJob = pqJobMerge(qualityJob, r);
+      else if (qualityJob.state !== 'canceled') qualityJob.state = 'canceling';
+      renderQualityJob();
+    }
+  } catch (e) { toast('停止失败：' + pqErrorText(e), 'err'); }
+}
+async function pqSubmitJob(mode, targets) {
+  if (!qualityData || qualitySubmitting || pqJobActive(qualityJob)) return;
+  const body = {
+    mode,
+    profile_version: qualityData.profile_version || '',
+    targets: targets.slice().sort((a,b) => a.id.localeCompare(b.id)), download: mode !== 'quick' && pqCaps().download !== false,
+  };
+  const key = JSON.stringify(body);
+  if (!qualityPendingIntent || qualityPendingIntent.key !== key || Date.now()-qualityPendingIntent.at >= 86400000)
+    qualityPendingIntent = {key, id:proxyOperationID(), at:Date.now()};
+  body.operation_id = qualityPendingIntent.id;
+  qualitySubmitting = true;
+  renderQualitySelection();
+  try {
+    const r = await api('proxy-quality/jobs', { method: 'POST', body: JSON.stringify(body) });
+    if (!r.job_id) throw new Error('未收到任务编号，请按相同范围重试');
+    qualityPendingIntent = null;
+    qualityJob = pqJobNormalize(Object.assign({ job_id: r.job_id, state: r.state || 'queued', mode, total: r.total != null ? r.total : targets.length, queued: r.queued != null ? r.queued : targets.length }, r));
+    qualityJobEpoch++;
+    qualityJobBackoff = 0;
+    renderQualityJob();
+    pqScheduleJobPoll(2000);
+    toast(r.reused ? '已复用同批检测任务（取消会影响全批）' : '已创建检测任务', 'ok');
+    return qualityJob;
+  } catch (e) {
+    if (e.status >= 400 && e.status < 500) qualityPendingIntent = null;
+    toast('提交检测失败：' + pqErrorText(e), 'err');
+    return null;
+  } finally {
+    qualitySubmitting = false;
+    renderQualitySelection();
+  }
+}
+async function pqStartBatch(mode) {
+  mode = mode || ($('pqMode') && $('pqMode').value) || 'standard';
+  if (!pqEnabled()) { toast(pqDisabledReason() || '质量检测未启用', 'err'); return; }
+  if (qualityJob && pqJobActive(qualityJob.state)) { toast('已有检测任务进行中，请等待完成或先停止', 'err'); return; }
+  if (mode === 'deep' && !pqCaps().deep) { toast('深度检测需要三个地区的节点', 'err'); return; }
+  const picked = pqSelectionIds();
+  if (!picked.length) { toast('没有可检测的启用槽', 'err'); return; }
+  const targets = [];
+  for (const row of picked) {
+    const g = pqGenerationOf(row.slot, row.sm);
+    if (!Number.isSafeInteger(g)) { toast('槽 ' + row.slot.id + ' 的代际超出安全整数范围，请升级格式后重试', 'err'); return; }
+    targets.push({ id: row.slot.id, generation: g });
+  }
+  const pageIDs = new Set(pqPageRows(pqVisibleRows()).map(r=>r.slot.id));
+  const hidden = [...qualitySelected].filter(id => !pageIDs.has(id)).length;
+  const totalMiB = pqPlanDownloadMiB(mode, targets.length);
+  const reasons = [];
+  if (qualityWholePool) reasons.push('全部启用槽');
+  if (mode === 'deep') reasons.push('深度检测（三节点）');
+  if (hidden > 0) reasons.push('含隐藏选中 ' + hidden + ' 条');
+  if (!qualitySelected.size && targets.length > 25) reasons.push('当前筛选全量 ' + targets.length + ' 条');
+  if (totalMiB > 100) reasons.push('测速正文预算 ' + totalMiB + ' MiB');
+  if (reasons.length && !confirm('确认提交 ' + targets.length + ' 条' + (PQ_MODE_LABEL[mode] || mode) + '检测：' + reasons.join('、') + '？预计下载 ' + totalMiB + ' MiB。')) return;
+  await pqSubmitJob(mode, targets);
+}
+async function pqStartJobForSlot(id, mode) {
+  if (!pqEnabled()) { toast(pqDisabledReason() || '质量检测未启用', 'err'); return; }
+  if (qualityJob && pqJobActive(qualityJob.state)) { toast('已有检测任务进行中，请等待完成或先停止', 'err'); return; }
+  const slot = (proxyData && proxyData.slots || []).find(s => s.id === id);
+  if (!slot) return;
+  const g = pqGenerationOf(slot, pqSummaryOf(id));
+  if (!Number.isSafeInteger(g)) { toast('代际超出安全整数范围，请升级格式后重试', 'err'); return; }
+  if (mode === 'deep' && !confirm('确认对 ' + esc(slot.name || slot.id) + ' 提交深度检测（三节点，约 8 MiB）？')) return;
+  await pqSubmitJob(mode, [{ id, generation: g }]);
+}
+function pqAdoptActiveJob() {
+  const list = (qualityData && qualityData.active_jobs) || [];
+  const act = list.find(j => j && pqJobActive(j.state));
+  if (!act) return;
+  if (qualityJob && qualityJob.job_id === act.job_id) return;
+  qualityJob = pqJobNormalize(act);
+  qualityJobEpoch++;
+  qualityJobBackoff = 0;
+  renderQualityJob();
+  pqScheduleJobPoll(2000);
+}
+
+/* —— 批量代理管理（预览 → 确认）—— */
+function pqCountOf(v) {
+  if (Array.isArray(v)) return v.length;
+  if (typeof v === 'number') return v;
+  if (v && typeof v === 'object') return Object.keys(v).length;
+  return 0;
+}
+function renderQualityBulkPreview() {
+  const el = $('pqBulkPreview'), btn = $('pqBulkConfirmBtn');
+  if (!el || !btn) return;
+  const s = qualityBulkPreview;
+  if (!s) { el.textContent = ''; btn.disabled = true; return; }
+  const blocked = s.blocked || [];
+  el.innerHTML = '批量' + esc(PQ_BULK_LABEL[s.action] || s.action) + '预览：影响 <b>' + pqCountOf(s.affected) + '</b> 个槽 · 涉及 <b>' + pqCountOf(s.bindings) + '</b> 个绑定' +
+    (blocked.length ? ' · <span class="pq-blocked">阻塞 ' + blocked.length + ' 条：' + blocked.map(b => esc(b.id) + '（' + esc(pqBulkBlockedText(b.code)) + '）').join('、') + '</span>' : '') +
+    (s.action === 'disable' && pqCountOf(s.bindings) ? ' · 这些账号将停止出站。' : '') +
+    (blocked.length ? '。请剔除后重新预览。' : '。确认后提交同一版本。');
+  btn.disabled = blocked.length > 0;
+}
+const PQ_BULK_LABEL = { enable: '启用', disable: '停用', high: '设为高速', low: '设为低速', delete: '删除' };
+function pqBulkBlockedText(code) {
+  const m = { has_bindings: '仍有账号绑定', in_use: '使用中', not_found: '槽不存在', stale: '代际已变', conflict: '版本冲突' };
+  return m[code] || code || '不可执行';
+}
+async function pqBulkPreviewNow() {
+  if (!proxyData) return;
+  const ids = [...qualitySelected];
+  if (!ids.length) { toast('请先勾选要批量操作的代理槽', 'err'); return; }
+  const action = ($('pqBulkAction') && $('pqBulkAction').value) || 'enable';
+  const body = { preview: true, expected_revision: proxyData.revision, operation_id: proxyOperationID(), action, ids };
+  try {
+    const r = await api('proxies/bulk', { method: 'POST', body: JSON.stringify(body) });
+    qualityBulkPreview = {
+      preview_id: r.preview_id, revision: r.revision != null ? r.revision : proxyData.revision,
+      action, ids, affected: r.affected, bindings: r.bindings,
+      blocked: Array.isArray(r.blocked) ? r.blocked : [], operation_id: body.operation_id,
+    };
+    renderQualityBulkPreview();
+  } catch (e) {
+    qualityBulkPreview = null; renderQualityBulkPreview();
+    $('pqBulkPreview').textContent = pqErrorText(e);
+    toast(pqErrorText(e), 'err');
+  }
+}
+async function pqBulkConfirmNow() {
+  const s = qualityBulkPreview;
+  if (!s || (s.blocked || []).length) return;
+  if (s.revision !== proxyData.revision || s.action !== $('pqBulkAction').value || s.ids.length !== qualitySelected.size || s.ids.some(id => !qualitySelected.has(id))) {
+    pqClearBulkPreview(); toast('列表或选择有变化，请重新预览', 'err'); return;
+  }
+  const body = { preview: false, expected_revision: proxyData.revision, operation_id: s.operation_id, action: s.action, ids: s.ids, preview_id: s.preview_id };
+  try {
+    await api('proxies/bulk', { method: 'POST', body: JSON.stringify(body) });
+    qualityBulkPreview = null; qualitySelected.clear();
+    renderQualityBulkPreview();
+    toast('批量操作已提交', 'ok');
+    await loadProxies(true); loadQuality(true);
+  } catch (e) {
+    $('pqBulkPreview').textContent = pqErrorText(e);
+    if (e.status === 409) { qualityBulkPreview = null; renderQualityBulkPreview(); }
+    toast(pqErrorText(e), 'err');
+  }
+}
+
+/* —— 提醒 —— */
+function pqAlertText(code) {
+  const m = {
+    fault: '连续多轮代理故障', recovered: '代理已恢复', exit_changed: '固定出口发生改变',
+    exit_recovered: '固定出口已恢复', expiry_7d: '7 天内到期', expiry_1d: '1 天内到期',
+    expired: '已到期', node_anomaly: '检测源异常', node_recovered: '检测源已恢复',
+  };
+  return m[code] || code || '提醒';
+}
+function renderQualityAlerts() {
+  const box = $('pqAlertsBox'), host = $('pqAlerts');
+  if (!box || !host) return;
+  const alerts = (qualityData && qualityData.alerts) || [];
+  if (!alerts.length) { box.hidden = true; host.innerHTML = ''; return; }
+  box.hidden = false;
+  host.innerHTML = alerts.map(a => '<div class="pq-alert"><span class="tag warn">' + esc(pqAlertText(a.code)) + '</span> ' +
+    '<b>' + esc(a.slot_id ? proxySlotLabel(a.slot_id) : '检测节点') + '</b> <span class="hint">' + esc(pqTimeText(a.at)) + '</span> ' +
+    (a.acknowledged ? '<span class="tag mute">已确认</span>' : '<button class="xs" type="button" data-pqack="' + esc(a.id) + '">确认</button>') + '</div>').join('');
+}
+async function ackQualityAlert(id) {
+  try {
+    await api('proxy-quality/alerts/' + encodeURIComponent(id) + '/ack', { method: 'POST', body: '{}' });
+    toast('提醒已确认', 'ok');
+    await loadQuality(true);
+  } catch (e) { toast(pqErrorText(e), 'err'); }
+}
+
+/* —— 详情抽屉 —— */
+function openProxyDrawer(slotId, tab) {
+  qualityMetaPreview = null;
+  qualityDrawerReturnFocus = document.activeElement || null;
+  qualityDrawer = {
+    slotId, tab: tab || 'overview', detail: null, peerReports: [], loadingDetail: false,
+    history: null, historyWindow: '24h', historyLoading: false, historyError: '', compare: [],
+  };
+  $('pqDrawerVeil').classList.add('on');
+  renderQualityDrawer();
+  const close = $('pqDrawerClose');
+  if (close && close.focus) close.focus();
+  if (pqEnabled()) {
+    pqLoadDrawerHistory();
+    const sm = pqCurrentSummary(pqSummaryOf(slotId));
+    if (sm && sm.latest && sm.latest.report_id) pqLoadReportDetail(sm.latest.report_id);
+  }
+}
+function closeProxyDrawer() {
+  qualityMetaPreview = null;
+  qualityDrawer = null;
+  $('pqDrawerVeil').classList.remove('on');
+  if (qualityDrawerReturnFocus && qualityDrawerReturnFocus.focus) qualityDrawerReturnFocus.focus();
+  qualityDrawerReturnFocus = null;
+}
+function setQualityDrawerTab(tab) {
+  if (!qualityDrawer) return;
+  qualityDrawer.tab = tab;
+  if (tab === 'history' && !qualityDrawer.history && !qualityDrawer.historyLoading && qsEnabled()) pqLoadDrawerHistory();
+  if (tab === 'samples' && !qualityDrawer.detail) {
+    const sm = pqCurrentSummary(pqSummaryOf(qualityDrawer.slotId));
+    const rid = sm && sm.latest && sm.latest.report_id;
+    if (rid) pqLoadReportDetail(rid);
+  }
+  renderQualityDrawer();
+}
+function qsEnabled() { return pqEnabled(); }
+async function pqLoadReportDetail(reportId) {
+  const d = qualityDrawer;
+  if (!d) return;
+  d.loadingDetail = true; d.detailID = reportId;
+  try {
+    const r = await api('proxy-quality/reports/' + encodeURIComponent(reportId));
+    if (d !== qualityDrawer || d.detailID !== reportId || (r.slot_id && r.slot_id !== d.slotId)) return;
+    d.detail = r;
+    d.peerReports = Array.isArray(r.peer_reports) ? r.peer_reports : [];
+  } catch (e) {
+    d.detailError = pqErrorText(e);
+  }
+  if (d !== qualityDrawer || d.detailID !== reportId) return;
+  d.loadingDetail = false;
+  if (d.tab !== 'overview' || !d.metaDirty) renderQualityDrawer();
+}
+async function pqLoadDrawerHistory(more = false) {
+  const d = qualityDrawer;
+  if (!d || (more && (!d.nextCursor || d.historyLoading))) return;
+  const request = d.historyRequest = (d.historyRequest || 0) + 1;
+  if (!more) d.nextCursor = '';
+  d.historyLoading = true; d.historyError = '';
+  if (d.tab === 'history') renderQualityDrawer();
+  try {
+    const slot = ((proxyData && proxyData.slots) || []).find(s => s.id === d.slotId);
+    let q = '?limit=20&window=' + encodeURIComponent(d.historyWindow);
+    if (more) q += '&cursor=' + encodeURIComponent(d.nextCursor);
+    if (slot && slot.transport_generation != null) q += '&generation=' + encodeURIComponent(slot.transport_generation);
+    const r = await api('proxy-quality/slots/' + encodeURIComponent(d.slotId) + '/reports' + q);
+    if (qualityDrawer !== d || d.historyRequest !== request) return;
+    const page = Array.isArray(r.reports) ? r.reports : [];
+    d.history = more ? d.history.concat(page) : page;
+    d.compare = d.compare.filter(id => d.history.some(r => r.report_id === id));
+    d.nextCursor = r.next_cursor || '';
+  } catch (e) {
+    if (qualityDrawer === d && d.historyRequest === request) d.historyError = pqErrorText(e);
+  }
+  if (qualityDrawer === d && d.historyRequest === request) { d.historyLoading = false; if (d.tab === 'history') renderQualityDrawer(); }
+}
+function pqDrawerMetricsHTML(r) {
+  const l = (r && r.latency_ms) || {}, d = (r && r.download) || {};
+  const exit = pqExitSummary(r);
+  const med = pqLatencyMedian(r), mad = pqLatencyMAD(r), mbps = pqSpeed(r);
+  const ok = pqSuccessOf(r), att = pqAttemptedOf(r);
+  return '<div class="pq-dm4">' +
+    '<div><span class="k">延迟中位</span><b>' + (med == null ? '—' : pqR(med)) + '</b><span class="u">ms</span><i>' + (mad == null ? '波动 —' : '波动 ' + pqR(mad) + ' ms') + '</i></div>' +
+    '<div><span class="k">实测下载</span><b>' + (mbps == null ? '—' : Number(mbps).toFixed(2)) + '</b><span class="u">Mbps</span><i>' + (mbps == null ? esc(PQ_DL_LABEL[d.state] || d.state || '—') : (pqIsNum(d.bytes) ? (Number(d.bytes) / 1048576).toFixed(2) + ' MiB · ' + pqR(d.elapsed_ms || 0) + ' ms' : '')) + '</i></div>' +
+    '<div><span class="k">本轮成功率</span><b>' + (ok == null ? '—' : ok + '/' + (att == null ? '?' : att)) + '</b><i>' + esc('计划 ' + (r && r.planned != null ? r.planned : '—') + ' · 已执行 ' + (r && r.attempted != null ? r.attempted : '—')) + '</i></div>' +
+    '<div><span class="k">出口</span><b>' + esc(exit.main) + '</b><i>' + esc(exit.sub || '') + '</i></div>' +
+    '</div>';
+}
+function pqQuickText(sm) {
+  const q = sm && sm.quick;
+  if (!q) return '暂无快速抽检';
+  return '快速 ' + pqLatencyText(q) + ' · ' + pqSuccessText(q) + (q.node_id === 'cn-baidu-v1' ? ' · 出口 ' + pqExitSummary(q).main : '') + ' · ' + pqTimeText(q.finished_at || q.started_at);
+}
+function pqLastAttemptText(sm) {
+  const a = sm && sm.last_attempt;
+  if (!a) return '—';
+  return (a.verdict ? (PQ_VERDICT_LABEL[a.verdict] || a.verdict) + ' · ' : '') + pqTimeText(a.finished_at || a.started_at || '');
+}
+function pqSharedExitHTML(slotId) {
+  const groups = (qualityData && qualityData.groups) || [];
+  const hit = groups.filter(g => (g.ids || []).includes(slotId));
+  if (!hit.length) return '<div class="hint">未观测到共享出口（仅当前代际、15 分钟内的标准报告参与）。</div>';
+  return hit.map(g => '<div class="hint"><span class="num">' + esc(g.ip) + '</span> · ' + g.ids.length + ' 槽：' +
+    g.ids.map(id => {
+      const sm = pqSummaryOf(id), r = sm && sm.latest;
+      const sample = r && (r.exits || []).find(e => e.ip === g.ip);
+      return esc(id + (sample ? ' ×' + sample.count + '（' + pqTimeText(r.finished_at) + '）' : ''));
+    }).join('、') + '</div>').join('');
+}
+function pqDrawerOverviewHTML(slot, sm, r) {
+  const business = '<div class="pq-dsec"><h4>近 24 小时业务成功率 · ' + esc(pqBusinessText(sm.business)) +
+    '</h4><div class="hint">按聊天最终出站槽统计，含上游错误；取消和未知不计入分母，不参与线路评分。</div></div>';
+  const meta = sm.metadata || {};
+  const q = (r && r.quality) || {};
+  const parts = q.parts || {};
+  const partHTML = ['success', 'latency', 'stability', 'speed'].map(k =>
+    '<li><span>' + PQ_PART_NAME[k] + '</span><b>' + (parts[k] != null ? esc(parts[k]) : '—') + '</b><i>/' + PQ_PART_MAX[k] + '</i></li>').join('');
+  const reasons = {quick_not_rated:'快速检测只测延迟和出口',measurement_not_completed:'未完成',attempts_incomplete:'样本不全',source_anomaly:'检测源异常',download_disabled:'未开启下载',download_limited:'下载速度受限',download_too_fast:'用时过短',success_below_3:'成功样本少于 3 次'};
+  const missing = (q.missing || []).map(m => reasons[m] || m).join('、');
+  const warnings = (r && r.warnings) || [];
+  const exitAction = pqCaps().domestic
+    ? '<span class="hint">IPIP 每轮只查一次，不能判断固定出口变化。</span>'
+    : '<button class="xs" type="button" data-pqact="use-exits">采用 15 分钟内有效综合或深度报告的出口</button>';
+  const metaForm = '<div class="pq-dsec"><h4>元数据（分组 / 标签 / 有效期 / 固定出口预期）</h4>' +
+    '<div class="grid2"><label class="fld"><span class="lb">分组</span><input id="pqMetaGroup" value="' + esc(meta.group || '') + '" maxlength="64"></label>' +
+    '<label class="fld"><span class="lb">标签（| 分隔）</span><input id="pqMetaTags" value="' + esc((meta.tags || []).join('|')) + '"></label>' +
+    '<label class="fld"><span class="lb">到期时间 RFC3339 或留空</span><input id="pqMetaExpires" value="' + esc(meta.expires_at || '') + '" placeholder="2027-01-01T00:00:00Z"></label>' +
+    '<label class="fld"><span class="lb">固定出口预期 IP</span><input readonly id="pqMetaFixed" value="' + esc((meta.fixed_ips || []).join('|')) + '"></label></div>' +
+    '<div class="pq-actions">' + exitAction + '<button class="xs" type="button" data-pqact="clear-exits">清空预期</button></div>' +
+    '<div class="pq-actions"><button class="xs" type="button" id="pqMetaPreviewBtn" data-pqact="preview-meta">预览元数据</button><button class="xs primary" type="button" id="pqMetaConfirmBtn" data-pqact="confirm-meta" disabled>确认元数据</button></div>' +
+    '<div class="hint" id="pqMetaPreview" role="status"></div></div>';
+  if (!r) {
+    return '<div class="empty"><div class="big">尚无完整主节点检测报告</div>请先发起一次检测。检测不改账号与路由。</div>' + business + metaForm;
+  }
+  const domestic = r.node_id === 'cn-baidu-v1';
+  const modeName = domestic && r.mode === 'standard' ? '完整' : PQ_MODE_LABEL[r.mode] || r.mode || '';
+  return '<div class="pq-dsec"><h4>核心指标 <span class="hint">' + esc(modeName) + ' · ' + esc(r.node_id || '') + '</span></h4>' + pqDrawerMetricsHTML(r) +
+    (domestic ? '<div class="hint">延迟和成功率只统计百度响应。IPIP 单独查询一次出口，不能证明百度或腾讯云下载使用同一 IP。结果不代表 WorkBuddy 实际响应时间。</div>' : '') + '</div>' +
+    '<div class="pq-dsec"><h4>评分 v1 · ' + esc(pqScoreText(r)) + '</h4>' +
+    (q.score != null ? '<ul class="pq-parts">' + partHTML + '</ul>' : '<div class="hint">暂不评级：' + esc(missing || PQ_VERDICT_LABEL[r.verdict] || r.verdict || '') + '</div>') +
+    (q.cap != null ? '<div class="hint">封顶：' + esc(q.cap) + '</div>' : '') +
+    (q.score != null && missing ? '<div class="hint">缺项：' + esc(missing) + '</div>' : '') +
+    (warnings.length ? '<div class="hint">提示：' + warnings.map(w => esc(w === 'exit_unavailable' ? 'IPIP 未返回有效出口，不影响延迟统计' : w)).join('；') + '</div>' : '') +
+    '<div class="hint">报告 ' + esc(r.report_id || '—') + ' · ' + esc(pqTimeText(r.finished_at || r.started_at)) + ' · 代际 ' + esc(r.generation != null ? r.generation : '—') + ' · 方法 ' + esc(r.method_version || '—') + '</div>' +
+    (!q.score && r.state ? '<div class="hint">状态：' + esc(PQ_STATE_LABEL[r.state] || r.state) + ' · ' + esc(PQ_VERDICT_LABEL[r.verdict] || r.verdict || '') + '</div>' : '') +
+    '</div>' +
+    business + '<div class="pq-dsec"><h4>出口明细</h4>' + pqExitsHTML(r) + '</div>' +
+    '<div class="pq-dsec"><h4>快速抽检与最近尝试</h4><div class="hint">' + esc(pqQuickText(sm)) + ' · 最近尝试：' + esc(pqLastAttemptText(sm)) + '</div></div>' +
+    '<div class="pq-dsec"><h4>共用出口</h4>' + pqSharedExitHTML(slot.id) + '</div>' +
+    '<div class="pq-dsec"><h4>原连通诊断（旧 /proxies/{id}/test）</h4>' + proxyProbeHTML(slot) +
+    '<div class="hint">原诊断使用当前 probe_mode，成功可能提前结束传输故障冷却，与新任务无关。</div></div>' +
+    metaForm;
+}
+function pqExitsHTML(r) {
+  const exits = (r && r.exits) || [];
+  if (!exits.length) return '<div class="hint">尚未解析到出口信息。</div>';
+  return '<table class="pq-exits"><thead><tr><th>IP</th><th>次数</th><th>地区</th><th>ASN / 组织</th><th>数据源</th></tr></thead><tbody>' +
+    exits.map(e => '<tr><td class="num">' + esc(e.ip || '—') + '</td><td>' + esc(e.count == null ? '—' : e.count) + '</td><td>' +
+      esc([e.country_code || e.country, e.city, e.timezone].filter(Boolean).join(' · ') || e.location_hint || '—') + '</td><td>' +
+      esc([e.asn ? 'AS' + e.asn : '', e.organization, e.isp ? 'ISP: ' + e.isp : '', e.network_type].filter(Boolean).join(' ') || '—') + '</td><td>' + esc([e.source, e.database_date].filter(Boolean).join(' · ') || '—') + '</td></tr>').join('') +
+    '</tbody></table>';
+}
+function pqDrawerSamplesHTML(d, r) {
+  let h = '';
+  if (d.loadingDetail) h += '<p class="hint">正在加载请求明细…</p>';
+  if (d.detailError) h += '<p class="proxy-editor-error">' + esc(d.detailError) + '</p>';
+  if (!r) return h + '<div class="empty">尚无检测报告。</div>';
+  const samples = Array.isArray(r.samples) ? r.samples : [];
+  const stages = r.node_id === 'cn-baidu-v1' ? {echo:'百度',exit:'IPIP 出口',download:'腾讯云下载'} : {};
+  h += '<div class="pq-dsec"><h4>逐样本明细</h4>';
+  if (!samples.length) {
+    h += '<div class="hint">' + (d.loadingDetail ? '加载中…' : '该报告未包含逐样本（概览摘要不带 samples）。') +
+      (r.report_id ? ' <button class="xs" type="button" data-pqact="reload-detail">加载明细</button>' : '') + '</div>';
+  } else {
+    h += '<table class="pq-samples"><thead><tr><th>#</th><th>阶段</th><th>耗时</th><th>HTTP</th><th>出口</th><th>结果</th><th>错误码</th></tr></thead><tbody>' +
+      samples.map(s => '<tr class="' + (s.ok ? '' : 'bad') + '"><td>' + esc(s.index == null ? '' : s.index) + '</td><td>' + esc(stages[s.stage] || s.stage || '—') + '</td><td class="num">' + esc(s.elapsed_ms == null ? '—' : pqR(s.elapsed_ms) + ' ms') + '</td><td>' + esc(s.http_status || '—') + '</td><td class="num">' + esc(s.ip || '—') + '</td><td>' + (s.ok ? '<span class="tag ok">成功</span>' : '<span class="tag bad">失败</span>') + '</td><td>' + esc(s.code || '') + '</td></tr>').join('') +
+      '</tbody></table>';
+  }
+  h += '</div>';
+  h += '<div class="pq-dsec"><h4>下载</h4>' + pqDownloadHTML(r) + '</div>';
+  const peers = d.peerReports || [];
+  if (peers.length) {
+    h += '<div class="pq-dsec"><h4>同轮辅节点（仅供参考，不混入主节点评分）</h4>' + peers.map(p =>
+      '<div class="pq-peer"><b>' + esc(p.node_id || '') + '</b> ' + esc(PQ_MODE_LABEL[p.mode] || p.mode || '') + ' · ' + esc(pqSuccessText(p)) + ' · ' + esc(pqLatencyText(p)) + ' · ' + esc(pqDownloadText(p)) + '</div>').join('') + '</div>';
+  }
+  return h;
+}
+function pqDownloadHTML(r) {
+  const d = (r && r.download) || {};
+  const mbps = d.state === 'limited' && pqIsNum(d.mbps) ? Number(d.mbps) : pqSpeed(r);
+  return '<div class="hint">状态 ' + esc(PQ_DL_LABEL[d.state] || d.state || '—') + ' · 字节 ' + esc(d.bytes == null ? '—' : d.bytes) + ' · 用时 ' + esc(d.elapsed_ms == null ? '—' : pqR(d.elapsed_ms) + ' ms') +
+    ' · 速度 ' + esc(mbps == null ? '—' : Number(mbps).toFixed(2) + ' Mbps') + (d.ip ? ' · 出口 ' + esc(d.ip) : '') + '</div>';
+}
+function pqComparable(r) {
+  return r && r.state === 'completed' && (r.mode === 'standard' || r.mode === 'deep') &&
+    r.planned === 5 && r.attempted === r.planned && r.verdict !== 'source_error';
+}
+function pqSlotComparisonHTML() {
+  if (qualitySelected.size < 2 || qualitySelected.size > 4) return '';
+  const slots = (proxyData && proxyData.slots || []).filter(s => qualitySelected.has(s.id));
+  if (slots.length !== qualitySelected.size) return '<p class="hint">已选线路发生变化，请重新选择。</p>';
+  return '<section class="pq-dsec"><h4>已选线路对比 · 近 15 分钟完整主节点结果</h4>' +
+    '<table class="pq-cmptable"><thead><tr><th>线路 / 时间</th><th>延迟 · 波动</th><th>下载</th><th>成功</th><th>质量</th><th>出口</th></tr></thead><tbody>' +
+    slots.map(slot => {
+      const sm = pqSummaryOf(slot.id), r = sm && sm.latest;
+      const ok = pqComparable(r) && ['all_passed', 'partial', 'none_passed'].includes(pqSlotStatus(slot, sm)) &&
+        r.profile_version === qualityData.profile_version && parseAPITime(r.finished_at);
+      return '<tr><td>' + esc(slot.name || slot.id) + (ok ? '<br>' + esc(pqTimeText(r.finished_at)) : '') + '</td>' +
+        (ok ? [pqLatencyText(r), pqDownloadText(r), pqSuccessText(r), pqScoreText(r), pqExitSummary(r).main].map(v => '<td>' + esc(v) + '</td>').join('') :
+          '<td colspan="5">暂无可比报告</td>') + '</tr>';
+    }).join('') + '</tbody></table></section>';
+}
+function pqTrendHTML(list) {
+  const valid = list.filter(r => pqComparable(r) && parseAPITime(r.finished_at));
+  const ref = valid[0];
+  const series = valid.filter(r => r.node_id === ref.node_id && r.profile_version === ref.profile_version && r.method_version === ref.method_version && r.generation === ref.generation);
+  if (series.length < 2) return '';
+  const end = parseAPITime(ref.finished_at), start = parseAPITime(series[series.length - 1].finished_at);
+  if (end <= start) return '';
+  let html = '<section class="pq-dsec"><h4>已加载趋势 · ' + esc(ref.node_id) + ' · ' + series.length + ' 份完整报告</h4>' +
+    '<div class="hint">' + esc(pqTimeText(series[series.length - 1].finished_at)) + ' — ' + esc(pqTimeText(ref.finished_at)) + ' · 缺测不补零</div>';
+  for (const [label, read, unit] of [['延迟 ms', pqLatencyMedian, 'ms'], ['下载 Mbps', pqSpeed, 'Mbps'], ['成功率 %', pqSuccessRate, '%']]) {
+    const points = series.filter(r => read(r) != null);
+    if (points.length < 2) continue;
+    const values = points.map(read), max = Math.max(...values), min = Math.min(...values);
+    const dots = points.map(r => {
+      const x = 2 + 96 * (parseAPITime(r.finished_at) - start) / (end - start);
+      const y = min === max ? 22 : 39 - 34 * (read(r) - min) / (max - min);
+      return '<circle cx="' + x + '%" cy="' + y + '" r="3" fill="currentColor"><title>' +
+        esc(pqTimeText(r.finished_at) + ' · ' + read(r).toFixed(2) + ' ' + unit) + '</title></circle>';
+    }).join('');
+    html += '<div class="pq-trend"><span>' + label + '</span><svg role="img" aria-label="' + label + '，按时间从左到右">' + dots +
+      '</svg><span>' + +min.toFixed(1) + '–' + +max.toFixed(1) + '</span></div>';
+  }
+  return html + '</section>';
+}
+function pqDrawerHistoryHTML(d) {
+  let h = '<div class="pq-dsec"><div class="pq-actions"><span class="hint">时间窗：</span>' +
+    ['24h', '7d', '30d'].map(w => '<button class="xs' + (d.historyWindow === w ? ' primary' : '') + '" type="button" data-pqwindow="' + w + '">' + w + '</button>').join('') +
+    '<span class="grow"></span><button class="xs" type="button" data-pqact="reload-history">重新载入</button></div></div>';
+  h += pqSlotComparisonHTML();
+  if (d.historyLoading) h += '<p class="hint">正在读取历史报告…</p>';
+  if (d.historyError) h += '<p class="proxy-editor-error">' + esc(d.historyError) + '</p>';
+  const list = d.history || [];
+  if (!d.historyLoading && d.history && !list.length) h += '<div class="empty">此时间窗暂无历史报告。</div>';
+  if (list.length) {
+    h += pqTrendHTML(list);
+    h += '<div class="pq-histlist">' + list.map(r => '<label class="pq-hist">' +
+      '<input type="checkbox" data-pqcmp="' + esc(r.report_id) + '"' + (d.compare.includes(r.report_id) ? ' checked' : '') + '>' +
+      '<span class="num">' + esc(pqTimeText(r.finished_at || r.started_at)) + '</span>' +
+      '<span class="tag mute">' + esc([PQ_MODE_LABEL[r.mode] || r.mode, r.node_id, r.state === "completed" ? "" : PQ_STATE_LABEL[r.state]].filter(Boolean).join(' · ')) + '</span>' +
+      '<span>' + esc(pqLatencyText(r)) + ' · ' + esc(pqDownloadText(r)) + ' · ' + esc(pqSuccessText(r)) + ' · ' + esc(pqScoreText(r)) + '</span>' +
+      '<span class="hint">' + esc(PQ_VERDICT_LABEL[r.verdict] || r.verdict || '') + '</span></label>').join('') + '</div>' +
+      '<div class="hint">勾选两份报告对比（最多 2 份）。</div>';
+  }
+  if (d.compare.length === 2) {
+    const a = list.find(r => r.report_id === d.compare[0]), b = list.find(r => r.report_id === d.compare[1]);
+    if (a && b) h += pqCompareReportsHTML(a, b);
+  }
+  if (d.compare.length < 2 && list.length > 1) h += '<div class="hint">当前已选 ' + d.compare.length + '/2 份。</div>';
+  if (d.nextCursor && !d.historyLoading) h += '<button class="xs" type="button" data-pqact="more-history">加载更多报告</button>';
+  return h;
+}
+function pqExitChangeText(a, b) {
+  const parts = [];
+  for (const v6 of [false, true]) {
+    const rows = [a, b].map(r => ((r && r.exits) || []).filter(e => e && e.ip && e.count > 0 && e.ip.includes(':') === v6));
+    if (!rows[0].length && !rows[1].length) continue;
+    const label = v6 ? 'IPv6 ' : 'IPv4 ';
+    if (rows.some(xs => xs.reduce((n, e) => n + Number(e.count), 0) < 2)) {
+      parts.push(label + '同族样本不足');
+      continue;
+    }
+    const [before, after] = rows.map(xs => [...new Set(xs.map(e => e.ip))].sort().join('、'));
+    parts.push(label + (before === after ? '出口未变（' + before + '）' : before + ' → ' + after));
+  }
+  return parts.join('；') || '暂无可比较的出口';
+}
+function pqCompareReportsHTML(a, b) {
+  const la = pqLatencyMedian(a), lb = pqLatencyMedian(b);
+  const sa = pqSpeed(a), sb = pqSpeed(b);
+  const oa = pqSuccessRate(a), ob = pqSuccessRate(b);
+  const qa = pqScoreOf(a), qb = pqScoreOf(b);
+  if (a.node_id !== b.node_id || a.profile_version !== b.profile_version || a.method_version !== b.method_version || a.generation !== b.generation || !pqComparable(a) || !pqComparable(b)) {
+    return '<div class="hint">请选择同代际、同节点与同方法版本的两份完整综合或深度报告。</div>';
+  }
+  function dv(x, y, unit) { if (x == null || y == null) return '—'; const n = y - x; return (n > 0 ? '+' : '') + (Math.round(n * 100) / 100) + (unit || ''); }
+  return '<div class="pq-cmp"><h4>报告对比</h4><table class="pq-cmptable"><thead><tr><th>指标</th><th>' + esc(pqTimeText(a.finished_at || a.started_at)) + '</th><th>' + esc(pqTimeText(b.finished_at || b.started_at)) + '</th><th>差值</th></tr></thead><tbody>' +
+    '<tr><td>延迟中位</td><td>' + esc(la == null ? '—' : pqR(la) + ' ms') + '</td><td>' + esc(lb == null ? '—' : pqR(lb) + ' ms') + '</td><td>' + esc(dv(la, lb, ' ms')) + '</td></tr>' +
+    '<tr><td>下载</td><td>' + esc(sa == null ? '—' : Number(sa).toFixed(2) + ' Mbps') + '</td><td>' + esc(sb == null ? '—' : Number(sb).toFixed(2) + ' Mbps') + '</td><td>' + esc(dv(sa, sb, ' Mbps')) + '</td></tr>' +
+    '<tr><td>成功率</td><td>' + esc(pqSuccessText(a)) + '</td><td>' + esc(pqSuccessText(b)) + '</td><td>' + esc(dv(oa, ob, ' 个百分点')) + '</td></tr>' +
+    '<tr><td>评分</td><td>' + esc(pqScoreText(a)) + '</td><td>' + esc(pqScoreText(b)) + '</td><td>' + esc(dv(qa, qb, '')) + '</td></tr>' +
+    '</tbody></table><div class="hint">出口变化：' + esc(pqExitChangeText(a, b)) + '</div></div>';
+}
+function pqDrawerAccountsHTML(slotId) {
+  const accounts = Object.entries((proxyData && proxyData.accounts) || {}).filter(([, b]) => b && b.assigned && b.slot_id === slotId);
+  if (!accounts.length) return '<div class="empty">暂无账号固定绑定到此槽。</div>';
+  return '<button type="button" class="xs" data-pqact="bindings">前往账号绑定</button>' +
+    accounts.map(([uid, b]) => '<div class="pq-acct"><b>' + esc(uid) + '</b><div class="hint">' + proxyRouteHTML(b).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() + '</div></div>').join('');
+}
+function renderQualityDrawer() {
+  const d = qualityDrawer;
+  if (!d) return;
+  const slot = ((proxyData && proxyData.slots) || []).find(s => s.id === d.slotId) || { id: d.slotId, name: d.slotId, enabled: true, transport_generation: 0 };
+  const sm = pqCurrentSummary(pqSummaryOf(d.slotId),slot) || {};
+  const r = d.detail || sm.latest || null;
+  $('pqDrawerTitle').textContent = (slot.name || slot.id) + ' · 代理详情';
+  $('pqDrawerSub').textContent = '代际 ' + (slot.transport_generation != null ? slot.transport_generation : '—') + ' · ' + (slot.enabled === false ? '已停用' : '已启用') +
+    ' · ' + String(slot.id || d.slotId) + ' · 元数据版本 ' + (qualityData ? (qualityData.metadata_revision != null ? qualityData.metadata_revision : '—') : '—');
+  const body = $('pqDrawerBody');
+  for (const btn of $('pqDrawerTabs').querySelectorAll('[data-pqdt]')) {
+    btn.classList.toggle('on', btn.dataset.pqdt === d.tab);
+    btn.setAttribute('aria-selected', String(btn.dataset.pqdt === d.tab));
+  }
+  if (d.tab === 'overview') body.innerHTML = pqDrawerOverviewHTML(slot, sm, r);
+  else if (d.tab === 'samples') body.innerHTML = pqDrawerSamplesHTML(d, r);
+  else if (d.tab === 'history') body.innerHTML = pqDrawerHistoryHTML(d);
+  else body.innerHTML = pqDrawerAccountsHTML(d.slotId);
+}
+
+/* —— 监控设置 —— */
+function pqSetEstimate() {
+  const el = $('pqSetEstimate');
+  if (!el) return;
+  const interval = Math.max(1, Number($('pqSetInterval').value) || 30);
+  const n = qualitySettingsTargets.length;
+  const quickPerDay = Math.ceil(1440 / interval);
+  const dailyStd = $('pqSetDailyStandard').checked;
+  const echoes = n * quickPerDay * (pqCaps().domestic ? 6 : 1) + (dailyStd ? 5*n : 0);
+  const mib = dailyStd && $('pqSetDownload').checked ? n * 2 : 0;
+  el.textContent = '预计每天最多 ' + echoes + (pqCaps().domestic ? ' 次轻量请求、' : ' 次回显、') + mib + ' MiB 下载（快速抽检 ' + quickPerDay + ' 次/槽）';
+}
+function pqRenderTargets() {
+  const host = $('pqSetTargets');
+  if (!host) return;
+  const slots = (proxyData && proxyData.slots) || [];
+  host.innerHTML = slots.length ? slots.map(s => '<label class="pq-target"><input type="checkbox" data-pqtarget="' + esc(s.id) + '"' + (qualitySettingsTargets.includes(s.id) ? ' checked' : '') + '> ' +
+    esc(s.name || s.id) + ' <span class="hint">' + esc(s.id) + '</span></label>').join('') : '<span class="hint">暂无代理槽</span>';
+}
+function pqFillSettings() {
+  const s = qualitySettings;
+  if (!s) return;
+  $('pqSetEnabled').checked = !!s.enabled;
+  $('pqSetInterval').value = s.interval_minutes != null ? s.interval_minutes : 30;
+  $('pqSetDailyStandard').checked = !!s.daily_standard;
+  $('pqSetDailyHour').value = s.daily_hour_utc != null ? s.daily_hour_utc : 0;
+  $('pqSetInterval').min = pqCaps().domestic ? 60 : 5;
+  $('pqSetDailyStandard').disabled = $('pqSetDailyHour').disabled = !!pqCaps().domestic;
+  if (pqCaps().domestic) {
+    $('pqSetInterval').value = Math.max(60, Number($('pqSetInterval').value));
+    $('pqSetDailyStandard').checked = false;
+  }
+  $('pqSetDailyMib').value = s.daily_mib != null ? s.daily_mib : 500;
+  $('pqSetDownload').checked = s.download !== false;
+  qualitySettingsTargets = Array.isArray(s.targets) ? s.targets.slice() : [];
+  const nodes = (qualityData && qualityData.nodes) || [];
+  const status = qualityData.node_status || {}, db = qualityData.databases || {};
+  $('pqNodeStatus').textContent = nodes.map(n => {
+    const state = status[n.id] || {};
+    return n.region + ' / ' + n.id + '：' + (state.paused ? '暂停' : state.last_success ? '最近成功 ' + pqTimeText(state.last_success) : '已注册，尚未验证');
+  }).concat(['city','asn','isp'].map(k => k.toUpperCase() + '：' + (db[k] || '未配置'))).join(' · ');
+  const sel = $('pqSetPrimaryNode');
+  sel.innerHTML = nodes.length ? nodes.map(n => '<option value="' + esc(n.id) + '">' + esc(n.id) + (n.region ? ' · ' + esc(n.region) : '') + '</option>').join('') : '<option value="">无已注册节点</option>';
+  sel.value = s.primary_node || (nodes[0] ? nodes[0].id : '');
+  $('pqSetRevision').textContent = '设置版本 r' + (s.revision != null ? s.revision : '?');
+  pqRenderTargets();
+  pqSetEstimate();
+  $('pqSetError').textContent = '';
+  qualitySettingsDirty = false;
+}
+function pqToggleSettingTarget(id, on) {
+  const i = qualitySettingsTargets.indexOf(id);
+  if (on && i < 0) qualitySettingsTargets.push(id);
+  if (!on && i >= 0) qualitySettingsTargets.splice(i, 1);
+  qualitySettingsDirty = true;
+  pqSetEstimate();
+  pqRenderTargets();
+}
+async function loadQualitySettings() {
+  if (!pqEnabled()) { $('pqSetNote').textContent = pqDisabledReason() || '质量检测未启用'; return; }
+  try {
+    qualitySettings = await api('proxy-quality/settings');
+    $('pqSetNote').textContent = pqCaps().domestic ? '国内站监控默认关闭。仅在获准时开启，间隔至少 60 分钟，只做快速检测。下载需手动发起。' : '监控默认关闭。开启必须明确选择槽集合与频率；按 UTC 周期去重，错过不追补。';
+    pqFillSettings();
+  } catch (e) { $('pqSetNote').textContent = '读取监控设置失败：' + pqErrorText(e); }
+}
+async function pqSaveSettings() {
+  if (!qualitySettings) { toast('请先载入监控设置', 'err'); return; }
+  const read = {
+    enabled: !!$('pqSetEnabled').checked,
+    interval_minutes: Number($('pqSetInterval').value),
+    targets: qualitySettingsTargets.slice(),
+    daily_standard: !!$('pqSetDailyStandard').checked,
+    daily_hour_utc: Number($('pqSetDailyHour').value),
+    daily_mib: Number($('pqSetDailyMib').value),
+    primary_node: $('pqSetPrimaryNode').value,
+    download: !!$('pqSetDownload').checked,
+  };
+  const err = $('pqSetError');
+  if (read.enabled && !read.targets.length) { err.textContent = '开启监控前必须选择至少一个槽'; return; }
+  if (pqCaps().domestic && read.enabled && (read.interval_minutes < 60 || read.daily_standard)) { err.textContent = '国内站只支持间隔至少 60 分钟的快速抽检'; return; }
+  if (!Number.isFinite(read.interval_minutes) || read.interval_minutes < 5 || read.interval_minutes > 1440) { err.textContent = '抽检间隔需在 5–1440 分钟之间'; return; }
+  if (read.daily_hour_utc < 0 || read.daily_hour_utc > 23 || !Number.isInteger(read.daily_hour_utc)) { err.textContent = '每日综合时点需为 0–23 的 UTC 小时'; return; }
+  if (!Number.isFinite(read.daily_mib) || read.daily_mib < 0) { err.textContent = '每日下载上限需为非负 MiB'; return; }
+  const body = Object.assign({}, read, { expected_revision: qualitySettings.revision, operation_id: proxyOperationID() });
+  try {
+    const r = await api('proxy-quality/settings', { method: 'PUT', body: JSON.stringify(body) });
+    qualitySettings = Object.assign({}, qualitySettings, read, { revision: r && r.revision != null ? r.revision : qualitySettings.revision });
+    qualitySettingsDirty = false;
+    $('pqSetRevision').textContent = '设置版本 r' + (qualitySettings.revision != null ? qualitySettings.revision : '?');
+    err.textContent = '';
+    toast('监控设置已保存', 'ok');
+    loadQuality(true);
+  } catch (e) { err.textContent = pqErrorText(e) + '；输入仍保留，请重新载入后重试'; }
+}
+
+/* —— 元数据（单槽预览 → 确认 / CSV 导入）—— */
+function pqMetaRowsFromSummary(id) {
+  const sm = pqSummaryOf(id) || {};
+  const m = sm.metadata || {};
+  return { id, group: m.group || '', tags: Array.isArray(m.tags) ? m.tags.slice() : [], expires_at: m.expires_at || '', fixed_ips: Array.isArray(m.fixed_ips) ? m.fixed_ips.slice() : [] };
+}
+function pqSplitList(text) { return String(text || '').split(/[|;,]+/).map(s => s.trim()).filter(Boolean); }
+function pqIsRFC3339(s) {
+  if (!s) return true;
+  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(s);
+}
+function pqMetaPost(preview, rows, previewId) {
+  const body = { preview: !!preview, expected_revision: qualityData ? qualityData.metadata_revision : 0, operation_id: proxyOperationID(), rows };
+  if (!preview && previewId) {
+    body.preview_id = previewId;
+    // The preview response includes read-only action/before fields.
+    body.rows = rows.map(({id, group, tags, expires_at, fixed_ips}) => ({id, group, tags, expires_at, fixed_ips}));
+  }
+  return api('proxy-quality/metadata', { method: 'POST', body: JSON.stringify(body) });
+}
+async function pqPreviewSlotMeta(slotId) {
+  const group = $('pqMetaGroup').value.trim();
+  const tags = pqSplitList($('pqMetaTags').value);
+  const expires = $('pqMetaExpires').value.trim();
+  const fixed = pqSplitList($('pqMetaFixed').value);
+  if (!pqIsRFC3339(expires)) { $('pqMetaPreview').textContent = 'expires_at 需为 RFC3339（如 2027-01-01T00:00:00Z）或留空'; return; }
+  const row = { id: slotId, group, tags, expires_at: expires, fixed_ips: fixed };
+  try {
+    const r = await pqMetaPost(true, [row]);
+    qualityMetaPreview = { preview_id: r.preview_id, revision: r.revision, rows: r.rows || [row], slotId };
+    $('pqMetaPreview').textContent = '预览已生成（版本 r' + (r.revision != null ? r.revision : '?') + '）：确认后写入此槽元数据。';
+    const btn = $('pqMetaConfirmBtn'); if (btn) btn.disabled = false;
+  } catch (e) { $('pqMetaPreview').textContent = pqErrorText(e); }
+}
+async function pqConfirmSlotMeta() {
+  const p = qualityMetaPreview;
+  if (!p) return;
+  try {
+    await pqMetaPost(false, p.rows, p.preview_id);
+    qualityMetaPreview = null;
+    toast('元数据已保存', 'ok');
+    await loadQuality(true);
+    if (qualityDrawer) renderQualityDrawer();
+  } catch (e) { $('pqMetaPreview').textContent = pqErrorText(e); }
+}
+function pqParseCSV(text) {
+  const s = String(text || '').replace(/\r\n?/g, '\n');
+  const rows = [], row = []; let cur = '', q = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q) {
+      if (c === '"') { if (s[i + 1] === '"') { cur += '"'; i++; } else q = false; }
+      else cur += c;
+    } else if (c === '"') q = true;
+    else if (c === ',') { row.push(cur); cur = ''; }
+    else if (c === '\n') { row.push(cur); cur = ''; if (row.some(x => String(x).trim() !== '')) rows.push(row.slice()); row.length = 0; }
+    else cur += c;
+  }
+  row.push(cur);
+  if (row.some(x => String(x).trim() !== '')) rows.push(row);
+  return rows;
+}
+function pqParseMetaCSV(text) {
+  const table = pqParseCSV(text);
+  const errors = [], rows = [], seen = new Set();
+  let start = 0;
+  if (table.length && /^(id|slot_id)$/i.test(String(table[0][0] || '').trim())) {
+    if (table[0].slice(1).map(s=>s.trim().toLowerCase()).join(',') !== 'group,tags,expires_at') errors.push('表头仅支持 id,group,tags,expires_at');
+    start = 1;
+  }
+  if (table.length-start > 500) errors.push('一次最多导入 500 行');
+  const known = new Set(((proxyData && proxyData.slots) || []).map(s => s.id));
+  for (let i = start; i < table.length; i++) {
+    const c = table[i];
+    const id = String(c[0] || '').trim();
+    if (!id) { errors.push('第 ' + (i + 1) + ' 行：缺少 id'); continue; }
+    if (seen.has(id)) { errors.push('第 ' + (i + 1) + ' 行：重复 ID ' + id); continue; }
+    seen.add(id);
+    if (known.size && !known.has(id)) { errors.push('第 ' + (i + 1) + ' 行：未知槽 ID ' + id); continue; }
+    if (c.length !== 4) { errors.push('第 ' + (i+1) + ' 行：应为四列，固定出口只能从有效报告确认'); continue; }
+    const expires = String(c[3] || '').trim();
+    if (!pqIsRFC3339(expires)) { errors.push('第 ' + (i + 1) + ' 行：expires_at 不是 RFC3339'); continue; }
+    rows.push({ id, group: String(c[1] || '').trim(), tags: pqSplitList(c[2]), expires_at: expires, fixed_ips: pqMetaRowsFromSummary(id).fixed_ips });
+  }
+  return { rows, errors };
+}
+async function pqPreviewMetaImport() {
+  const input = $('pqMetaCsv').value;
+  const parsed = pqParseMetaCSV(input);
+  qualityImportPreview = null;
+  $('pqMetaImportConfirm').disabled = true;
+  const errEl = $('pqMetaImportError');
+  errEl.textContent = parsed.errors.join('；');
+  if (parsed.errors.length) { $('pqMetaImportPreview').textContent = ''; return; }
+  if (!parsed.rows.length) { errEl.textContent = 'CSV 中没有数据行'; return; }
+  try {
+    const r = await pqMetaPost(true, parsed.rows);
+    if (input !== $('pqMetaCsv').value) return;
+    qualityImportPreview = { preview_id: r.preview_id, revision: r.revision, rows: r.rows || parsed.rows };
+    const fmt = m => [m.group || '—', (m.tags || []).join('|') || '—', m.expires_at || '—'].join(' / ');
+    $('pqMetaImportPreview').textContent = '预览 ' + parsed.rows.length + ' 行（版本 r' + (r.revision != null ? r.revision : '?') + '）；确认后整批写入。\n' +
+      qualityImportPreview.rows.map(row=>row.id + '：' + (row.before ? fmt(row.before) + ' → ' : '未变化 ') + fmt(row)).join('\n');
+    $('pqMetaImportConfirm').disabled = false;
+  } catch (e) { errEl.textContent = pqErrorText(e); }
+}
+async function pqConfirmMetaImport() {
+  const p = qualityImportPreview;
+  if (!p) return;
+  try {
+    await pqMetaPost(false, p.rows, p.preview_id);
+    qualityImportPreview = null;
+    $('pqMetaImportConfirm').disabled = true;
+    $('pqMetaImportPreview').textContent = '已导入。';
+    toast('元数据已导入', 'ok');
+    $('pqMetaVeil').classList.remove('on');
+    await loadQuality(true);
+  } catch (e) { $('pqMetaImportError').textContent = pqErrorText(e); }
+}
+
+/* —— 报告 CSV 导出：RFC 4180 + 公式注入防护 + 默认遮蔽出口 —— */
+function pqCSVField(v) {
+  let s = String(v == null ? '' : v);
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  if (/[",\r\n]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
+  return s;
+}
+function pqMaskIP(ip) {
+  const s = String(ip || '');
+  if (!s) return '';
+  if (s.indexOf(':') >= 0) return s.split(':').slice(0, 3).join(':') + ':…';
+  const p = s.split('.');
+  return p.length === 4 ? p[0] + '.' + p[1] + '.' + p[2] + '.x' : s;
+}
+function pqExportCSV(fullIp) {
+  const rows = qualitySelected.size ? pqRows().filter(r => qualitySelected.has(r.slot.id)) : pqVisibleRows();
+  const head = ['slot_id', 'name', 'generation', 'mode', 'verdict', 'success', 'attempted', 'latency_median_ms', 'latency_mad_ms', 'download_mbps', 'download_state', 'score', 'grade', 'exits', 'group', 'tags', 'expires_at', 'finished_at'];
+  const out = [head.map(pqCSVField).join(',')];
+  for (const row of rows) {
+    const r = row.sm && row.sm.latest || null;
+    const meta = (row.sm && row.sm.metadata) || {};
+    const ips = r ? ((r.exits || []).map(e => e && e.ip).filter(Boolean)) : [];
+    out.push([
+      row.slot.id, row.slot.name || '', row.slot.transport_generation == null ? '' : row.slot.transport_generation,
+      r ? (r.mode || '') : '', r ? (r.verdict || '') : '', r && r.success != null ? r.success : '', r && r.attempted != null ? r.attempted : '',
+      r ? (pqLatencyMedian(r) == null ? '' : pqLatencyMedian(r)) : '', r ? (pqLatencyMAD(r) == null ? '' : pqLatencyMAD(r)) : '',
+      r ? (pqSpeed(r) == null ? '' : pqSpeed(r)) : '', r && r.download ? (r.download.state || '') : '',
+      r && r.quality && r.quality.score != null ? r.quality.score : '', r && r.quality ? (r.quality.grade || '') : '',
+      fullIp ? ips.join('|') : ips.map(pqMaskIP).join('|'),
+      meta.group || '', (meta.tags || []).join('|'), meta.expires_at || '', r ? (r.finished_at || r.started_at || '') : '',
+    ].map(pqCSVField).join(','));
+  }
+  return out.join('\r\n') + '\r\n';
+}
+function pqExportNow() {
+  try {
+    const csv = pqExportCSV(!!($('pqExportFullIp') && $('pqExportFullIp').checked));
+    const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'proxy-quality-' + new Date().toISOString().slice(0, 10) + '.csv';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast('已导出 ' + (qualitySelected.size ? qualitySelected.size : pqVisibleRows().length) + ' 条摘要 CSV', 'ok');
+  } catch (e) { toast('导出失败：' + e.message, 'err'); }
+}
+
+/* —— 加载 —— */
+async function loadQuality(quiet) {
+  if (qualityLoading) return false;
+  qualityLoading = true;
+  try {
+    const d = await api('proxy-quality/overview');
+    if (!d || typeof d !== 'object') throw new Error('质量接口响应格式异常');
+    qualityData = d;
+    qualityError = '';
+    pqAdoptActiveJob();
+    renderQualityAll();
+    if (qualitySettings && qualitySettings.revision !== d.settings_revision) qualitySettingsDirty = true;
+    return true;
+  } catch (e) {
+    qualityError = e && e.status === 404 ? '质量检测接口尚未启用（quality 模块未部署）；原代理管理与原连通诊断仍可用。' : pqErrorText(e);
+    if (e && e.status === 503) qualityData = null;
+    if (!qualityData) renderQualityAll();
+    if (!quiet) toast(qualityError, 'err');
+    return false;
+  } finally { qualityLoading = false; }
+}
+
+/* —— 事件接线（顶层）—— */
+$('pqTabList').onclick = () => pqSetTab('list');
+$('pqTabBindings').onclick = () => pqSetTab('bindings');
+$('pqTabMonitor').onclick = () => pqSetTab('monitor');
+function pqSetTab(tab) {
+  qualityTab = tab;
+  const panes = { list: 'pqPaneList', bindings: 'pqPaneBindings', monitor: 'pqPaneMonitor' };
+  for (const k of Object.keys(panes)) { const el = $(panes[k]); if (el) el.hidden = k !== tab; }
+  for (const [name,id] of Object.entries({list:'pqTabList',bindings:'pqTabBindings',monitor:'pqTabMonitor'})) {
+    const button = $(id); button.classList.toggle('on', name === tab); button.setAttribute('aria-selected', String(name === tab));
+  }
+  if (tab === 'monitor') { if (qualitySettings) pqSetEstimate(); else loadQualitySettings(); }
+  if (tab === 'bindings' && proxyData) renderProxyBindings();
+  if (tab === 'list') renderProxySlots();
+}
+$('pqSearch').addEventListener('input', () => { qualityPage=1; qualityFilter.q = $('pqSearch').value; renderProxySlots(); });
+$('pqPrev').onclick = () => { qualityPage--; renderProxySlots(); };
+$('pqNext').onclick = () => { qualityPage++; renderProxySlots(); };
+$('pqPageSize').onchange = () => { qualityPage = 1; qualityPageSize = Number($('pqPageSize').value); renderProxySlots(); };
+$('pqPick').onchange = () => {
+  const scope = $('pqPick').value;
+  $('pqPick').value = '';
+  if (!scope) return;
+  const failed = scope === 'failed' && qualityJob ? pqFailedTargets(qualityJob) : [];
+  const ids = scope === 'failed' ? failed.map(t=>t.id) : scope === 'page' ? pqPageRows(pqVisibleRows()).map(r=>r.slot.id)
+    : pqRows().filter(r=>r.slot.enabled && (scope === 'all' || !(r.sm && (r.sm.latest || r.sm.quick)))).map(r=>r.slot.id);
+  if (!ids.length) { toast('没有符合条件的槽，选择未更改', 'err'); return; }
+  qualityWholePool = scope === 'all';
+  qualitySelected = new Set(ids);
+  pqClearBulkPreview(); renderProxySlots();
+};
+$('pqMobileBtn').onclick = () => pqStartBatch();
+$('pqStatusFilter').addEventListener('change', () => { qualityFilter.status = $('pqStatusFilter').value; renderProxySlots(); });
+$('pqGradeFilter').addEventListener('change', () => { qualityFilter.grade = $('pqGradeFilter').value; renderProxySlots(); });
+$('pqGroupFilter').addEventListener('change', () => { qualityFilter.group = $('pqGroupFilter').value; renderProxySlots(); });
+$('pqSort').addEventListener('change', () => { qualityFilter.sort = $('pqSort').value; qualityFilter.dir = 1; renderProxySlots(); });
+$('pqSortDir').onclick = () => { qualityFilter.dir = (qualityFilter.dir || 1) === 1 ? -1 : 1; $('pqSortDir').textContent = qualityFilter.dir === 1 ? '↑' : '↓'; renderProxySlots(); };
+$('pqViewTable').onclick = () => { qualityLayout = 'table'; try { localStorage.setItem('pqLayout', 'table'); } catch (e) {} renderProxySlots(); };
+$('pqViewCard').onclick = () => { qualityLayout = 'card'; try { localStorage.setItem('pqLayout', 'card'); } catch (e) {} renderProxySlots(); };
+$('pqSelectAll').addEventListener('change', () => pqSelectAllVisible(!!$('pqSelectAll').checked));
+$('pqSelClear').onclick = () => pqClearSelection();
+$('pqCompareSlots').onclick = () => {
+  const rows = pqRows().filter(r => qualitySelected.has(r.slot.id));
+  if (rows.length >= 2 && rows.length <= 4) openProxyDrawer(rows[0].slot.id, 'history');
+};
+$('pqMode').addEventListener('change', () => renderQualitySelection());
+$('pqRunBtn').onclick = () => pqStartBatch();
+$('pqBulkAction').addEventListener('change', pqClearBulkPreview);
+$('pqBulkPreviewBtn').onclick = () => pqBulkPreviewNow();
+$('pqBulkConfirmBtn').onclick = () => pqBulkConfirmNow();
+$('pqExportBtn').onclick = () => pqExportNow();
+$('pqImportBtn').onclick = () => { $('pqMetaVeil').classList.add('on'); $('pqMetaImportError').textContent = ''; };
+$('pqMetaImportClose').onclick = () => { $('pqMetaVeil').classList.remove('on'); qualityImportPreview = null; $('pqMetaImportConfirm').disabled = true; };
+$('pqMetaImportPreviewBtn').onclick = () => pqPreviewMetaImport();
+$('pqMetaCsv').oninput = () => { qualityImportPreview=null; $('pqMetaImportConfirm').disabled=true; $('pqMetaImportPreview').textContent=''; };
+$('pqMetaImportConfirm').onclick = () => pqConfirmMetaImport();
+$('pqMetaFile').addEventListener('change', ev => {
+  const f = ev.target.files && ev.target.files[0];
+  if (!f) return;
+  const reader = new FileReader();
+  reader.onload = () => { $('pqMetaCsv').value = String(reader.result || ''); $('pqMetaCsv').oninput(); };
+  reader.readAsText(f);
+});
+$('pqJobCancel').onclick = () => pqCancelJob();
+$('pqJobRetry').onclick = pqRetryFailed;
+$('pqSetSave').onclick = () => pqSaveSettings();
+$('pqSetReload').onclick = () => loadQualitySettings();
+$('pqSetTargets').addEventListener('change', ev => {
+  const t = ev.target && ev.target.dataset && ev.target.dataset.pqtarget;
+  if (t) pqToggleSettingTarget(t, !!ev.target.checked);
+});
+$('pqSetInterval').addEventListener('input', pqSetEstimate);
+$('pqSetDailyStandard').addEventListener('change', pqSetEstimate);
+$('pqSetDownload').addEventListener('change', pqSetEstimate);
+$('pqSetEnabled').addEventListener('change', () => { qualitySettingsDirty = true; });
+$('pqAlerts').addEventListener('click', ev => {
+  const b = ev.target.closest('button[data-pqack]');
+  if (b) ackQualityAlert(b.dataset.pqack);
+});
+$('pqDrawerClose').onclick = () => closeProxyDrawer();
+$('pqDrawerVeil').addEventListener('click', ev => { if (ev.target === $('pqDrawerVeil')) closeProxyDrawer(); });
+$('pqDrawerTabs').addEventListener('click', ev => {
+  const b = ev.target.closest('button[data-pqdt]');
+  if (b) setQualityDrawerTab(b.dataset.pqdt);
+});
+function pqMetaEdited() {
+  qualityMetaPreview = null;
+  if (qualityDrawer) qualityDrawer.metaDirty = true;
+  if ($('pqMetaConfirmBtn')) $('pqMetaConfirmBtn').disabled = true;
+  if ($('pqMetaPreview')) $('pqMetaPreview').textContent = '';
+}
+$('pqDrawerBody').addEventListener('input', pqMetaEdited);
+$('pqDrawerBody').addEventListener('click', ev => {
+  const b = ev.target.closest('button[data-pqact],button[data-pqwindow]');
+  if (!b) return;
+  if (b.dataset.pqwindow) { if (qualityDrawer) { qualityDrawer.historyWindow = b.dataset.pqwindow; qualityDrawer.history = null; qualityDrawer.compare = []; pqLoadDrawerHistory(); } return; }
+  const act = b.dataset.pqact;
+  if (act === 'clear-exits') { $('pqMetaFixed').value=''; pqMetaEdited(); }
+  if (act === 'use-exits' && qualityDrawer) {
+    const sm = pqSummaryOf(qualityDrawer.slotId), report = sm && sm.latest;
+    const exits = report && (report.exits || []).filter(x=>x.count>0).map(x=>x.ip);
+    if (!report || !exits.length || Date.now()-Date.parse(report.finished_at)>900000) { toast('请先完成一次有效的综合或深度检测', 'err'); return; }
+    $('pqMetaFixed').value = exits.join('|'); pqMetaEdited();
+  }
+  if (act === 'reload-detail' && qualityDrawer) { const sm = pqCurrentSummary(pqSummaryOf(qualityDrawer.slotId)); if (sm && sm.latest) pqLoadReportDetail(sm.latest.report_id); }
+  if (act === 'reload-history') pqLoadDrawerHistory();
+  if (act === 'more-history') pqLoadDrawerHistory(true);
+  if (act === 'bindings') { closeProxyDrawer(); pqSetTab('bindings'); }
+  if (act === 'preview-meta' && qualityDrawer) pqPreviewSlotMeta(qualityDrawer.slotId);
+  if (act === 'confirm-meta') pqConfirmSlotMeta();
+});
+$('pqDrawerBody').addEventListener('change', ev => {
+  const t = ev.target;
+  if (!t || !t.dataset) return;
+  if (t.dataset.pqcmp && qualityDrawer) {
+    const id = t.dataset.pqcmp;
+    let arr = qualityDrawer.compare;
+    if (t.checked) { if (!arr.includes(id)) arr.push(id); if (arr.length > 2) arr.shift(); }
+    else arr = arr.filter(x => x !== id);
+    qualityDrawer.compare = arr;
+    renderQualityDrawer();
+  }
+});
+document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape' && qualityDrawer) closeProxyDrawer();
+});
+
 
 /* ── 添加账号 ─────────────────────────────────────────────────────── */
 function oauthErrorText(e) {
@@ -1803,7 +3318,7 @@ $('btnRefresh').onclick = async () => {
 /* ── 轮询 ─────────────────────────────────────────────────────────── */
 function refreshVisible() {
   if (view === 'accounts') loadOverview(true);
-  else if (view === 'proxies') loadProxies(true);
+  else if (view === 'proxies') { loadProxies(true); loadQuality(true); }
   else if (view === 'logs') loadLogs();
   else if (view === 'taskscenter') reattachQueueView();
 }

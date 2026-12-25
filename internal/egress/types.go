@@ -204,6 +204,7 @@ type Manager struct {
 	snapshot     atomic.Pointer[Config]
 	allowed      []*net.IPNet
 	transports   map[string]*generation
+	qualityInUse map[string]int
 	accountPools map[string]string
 	poolSequence uint64
 	poolClock    uint64

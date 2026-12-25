@@ -26,6 +26,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/prompt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/proxyquality"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
@@ -34,6 +35,7 @@ import (
 
 // Config handler 依赖。
 type Config struct {
+	Quality             proxyquality.BusinessSink
 	Pool                *pool.Pool
 	Upstream            *upstream.Client
 	APIKey              string // 空 = 不鉴权（静态值；与 Live 同时给出时 Live 优先）
@@ -602,6 +604,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		st.clientIP, st.userAgent = tr.clientIP, tr.userAgent
 	}
 	defer st.done()
+	var trace *egress.DispatchTrace
+	var readFailed bool
+	if h.cfg.Quality != nil {
+		trace = new(egress.DispatchTrace)
+		defer func() { observeChat(r.Context(), h.cfg.Quality, trace, st, readFailed) }()
+	}
 
 	// Read once: retries and prompt rewrites cannot relax the original requirement.
 	live := h.loadLive()
@@ -1054,7 +1062,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			log.Printf("[server] proxy routing bytes=%d image=%t high_required=%t high_selected=%t", class.Bytes, class.HasImage, class.RequireHigh, h.cfg.Upstream.Egress.HighSpeed(acct.UID))
 		}
 		chatAttempts++
-		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(sendCtx, acct, body, clientIP, chatMeta)
+		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(trace.Context(sendCtx), acct, body, clientIP, chatMeta)
 		responseHeaders := upstream.BusyRetryHeaders(rc)
 		// Common stream/non-stream preflight, before any downstream output. Prefix is
 		// replayed byte-for-byte; a generated frame disables automatic busy replay.
@@ -1390,6 +1398,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
 			}), upstream.WithErrorFrameObserver(func(payload string) { errFrame = payload }))
+			readFailed = stats.readFailed
 			switch {
 			case budget != nil && budget.ctx.Err() != nil:
 				st.status = 429

@@ -1,0 +1,7 @@
+{
+  "capabilities":{"enabled":true,"deep":true,"download":true,"geo":true},
+  "profile_version":"demo-v1","nodes":[{"id":"hk","region":"香港"},{"id":"jp","region":"日本"},{"id":"sg","region":"新加坡"}],
+  "budget":{"remaining_bytes":524288000,"remaining_echoes":5000},"settings_revision":1,"active_jobs":[],"alerts":[],"groups":[],
+  "slot_summaries":{"slot-1":{"generation":3,"latest":{"slot_id":"slot-1","generation":3,"report_id":"r1","job_id":"j1","run_seq":1,"node_id":"hk","profile_version":"demo-v1","method_version":"v1","started_at":"2026-12-25T15:00:00Z","finished_at":"2026-12-25T15:00:03Z","mode":"standard","state":"completed","verdict":"all_passed","planned":5,"attempted":5,"success":5,"skipped":0,"latency_ms":{"median":86,"mad":6,"min":79,"mean":86.6,"max":94},"download":{"state":"ok","bytes":2097152,"elapsed_ms":500,"mbps":33.55,"ip":"203.0.113.11"},"exits":[{"ip":"203.0.113.11","country_code":"HK","city":"香港","count":5,"asn":64496,"organization":"Example"}],"quality":{"score":96,"grade":"A","parts":{"success":40,"latency":25,"stability":13,"speed":18}},"warnings":[]},"business":{"success":4,"total":5,"incomplete":false},"metadata":{"group":"Asia","tags":["demo"]}}},
+  "as_of":"2026-12-25T15:01:00Z"
+}

@@ -198,6 +198,7 @@ func (m *Manager) RoundTrip(req *http.Request) (_ *http.Response, returnedErr er
 	r := req.Clone(httptrace.WithClientTrace(dialCtx, trace))
 	r.Header = req.Header.Clone()
 	r.Header.Del("Proxy-Authorization")
+	noteDispatch(r.Context(), h.SlotID, h.Generation)
 	resp, err := tr.RoundTrip(r)
 	if err == nil && h.SlotID != "" && resp.StatusCode == http.StatusProxyAuthRequired {
 		resp.Body.Close()

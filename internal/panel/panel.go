@@ -27,6 +27,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/httpauth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/proxyquality"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
@@ -35,7 +36,8 @@ import (
 
 // Config 面板依赖（main 装配注入）。
 type Config struct {
-	Egress *egress.Manager // Account routing and proxy management; nil in legacy tests.
+	Quality *proxyquality.Service // Nil when the private registry is absent or invalid.
+	Egress  *egress.Manager       // Account routing and proxy management; nil in legacy tests.
 	// LoginEndpoints is a fixture seam, never populated from management requests.
 	LoginEndpoints func(string) (string, string, string, string)
 	Pool           *pool.Pool
@@ -75,10 +77,12 @@ type Config struct {
 // Panel 管理面板 handler。挂载方式：外层 mux Handle("/panel/", panel)，
 // 本 mux 的 pattern 均带 /panel 前缀（外层不做前缀剥离）。
 type Panel struct {
-	cfg     Config
-	mux     *http.ServeMux
-	started time.Time
-	logs    *Ring
+	bulkMu       sync.Mutex
+	bulkPreviews map[string]bulkPreview
+	cfg          Config
+	mux          *http.ServeMux
+	started      time.Time
+	logs         *Ring
 
 	// logins 进行中的 OAuth 设备授权会话（state → 会话信息）。
 	// poll 成功或超时（loginTTL）后剔除；面板常驻进程，容量天然有界。
@@ -165,6 +169,7 @@ func (p *Panel) Logs() *Ring { return p.logs }
 
 func (p *Panel) routes() {
 	p.proxyRoutes()
+	p.qualityRoutes()
 	p.mux.HandleFunc("GET /panel/{$}", p.index)
 	p.mux.HandleFunc("GET /panel/app.js", p.appScript)
 	p.mux.HandleFunc("GET /panel/api/overview", p.withAuth(p.overview))

@@ -276,6 +276,9 @@ func transportKey(id string, g uint64) string {
 	return fmt.Sprintf("%s:%d", id, g)
 }
 func (m *Manager) inUseLocked(id string) bool {
+	if m.qualityInUse[id] > 0 {
+		return true
+	}
 	for _, g := range m.transports {
 		if g.slotID == id && g.callers.Load() > 0 {
 			return true

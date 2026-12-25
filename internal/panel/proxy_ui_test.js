@@ -404,3 +404,558 @@ test('speed tier shows legacy, saves high and displays it on bound accounts', as
   assert.match(h.ctx.accountRouteHTML('alice'), /高速/);
   h.ctx.openProxyEditor('slot-1'); assert.equal(h.form.elements.speed_tier.value, 'high');
 });
+
+// ── T04 代理池质量视图：概览 / 选择 / 批量 / 抽屉 / 设置 / 元数据 / CSV ──
+function qReport(over) {
+  const now = new Date().toISOString();
+  return Object.assign({
+    report_id: 'r1', slot_id: 'slot-1', generation: 3, job_id: 'j1', run_seq: 1, mode: 'standard', node_id: 'hk',
+    profile_version: 'demo-v1', method_version: 'v1', started_at: now, finished_at: now,
+    state: 'completed', verdict: 'all_passed', planned: 5, attempted: 5, success: 5, skipped: 0,
+    latency_ms: { median: 86, mad: 6, min: 79, mean: 86.6, max: 94 },
+    download: { state: 'ok', bytes: 2097152, elapsed_ms: 500, mbps: 33.55, ip: '203.0.113.11' },
+    exits: [{ ip: '203.0.113.11', country_code: 'HK', city: '香港', count: 5, asn: 64496, organization: 'Example' }],
+    quality: { score: 96, grade: 'A', parts: { success: 40, latency: 25, stability: 13, speed: 18 }, cap: null, missing: [] },
+    warnings: [],
+  }, over || {});
+}
+function qOverview(over) {
+  const now = new Date().toISOString();
+  return Object.assign({
+    capabilities: { enabled: true, deep: true, download: true, geo: true },
+    profile_version: 'demo-v1',
+    nodes: [{ id: 'hk', region: '香港' }],
+    budget: { remaining_bytes: 524288000, remaining_echoes: 5000 },
+    settings_revision: 1,
+    metadata_revision: 2,
+    active_jobs: [], alerts: [], groups: [{ ip: '203.0.113.11', ids: ['slot-1'] }],
+    slot_summaries: { 'slot-1': { generation: 3, latest: qReport(), business: { success: 4, total: 5, incomplete: false, canceled: 0, unknown: 0 }, metadata: { group: 'Asia', tags: ['demo'], expires_at: '', fixed_ips: [] } } },
+    as_of: now,
+  }, over || {});
+}
+
+test('quality overview renders four metrics, business rate and metadata from the current report', async () => {
+  const h = harness();
+  h.eval('qualityData = ' + JSON.stringify(qOverview()));
+  await h.ctx.loadProxies(true);
+  h.ctx.renderQualityAll();
+  const sum = h.el('pqSummary').innerHTML;
+  assert.match(sum, /已启用/);
+  assert.match(sum, /全部成功/);
+  assert.match(sum, /独立出口/);
+  assert.match(sum, /已观测/);
+  const html = h.el('proxySlots').innerHTML;
+  assert.match(html, /86/);
+  assert.match(html, /33\.55/);
+  assert.match(html, /5\/5/);
+  assert.match(html, /96/);
+  assert.match(html, /业务 4\/5/);
+  assert.match(html, /Asia/);
+  assert.match(html, /全部成功/);
+});
+
+test('slot status separates disabled, untested, stale generation and source errors', () => {
+  const h = harness();
+  const slot = fixture().slots[0];
+  const now = Date.now();
+  const fresh = () => new Date(now).toISOString();
+  assert.equal(h.ctx.pqSlotStatus(slot, { latest: { generation: 3, verdict: 'all_passed', finished_at: fresh() } }, now), 'all_passed');
+  assert.equal(h.ctx.pqSlotStatus(Object.assign({}, slot, { enabled: false }), { latest: { generation: 3, verdict: 'all_passed', finished_at: fresh() } }, now), 'disabled');
+  assert.equal(h.ctx.pqSlotStatus(slot, { latest: null }, now), 'untested');
+  assert.equal(h.ctx.pqSlotStatus(slot, { latest: { generation: 2, verdict: 'all_passed', finished_at: fresh() } }, now), 'stale');
+  assert.equal(h.ctx.pqSlotStatus(slot, { latest: { generation: 3, verdict: 'all_passed', finished_at: new Date(now - 16 * 60 * 1000).toISOString() } }, now), 'stale');
+  assert.equal(h.ctx.pqSlotStatus(slot, { latest: { generation: 3, verdict: 'source_error', finished_at: fresh() } }, now), 'source_error');
+  assert.equal(h.ctx.pqSlotStatus(slot, { latest: { generation: 3, verdict: 'partial', finished_at: fresh() } }, now), 'partial');
+});
+
+test('table and card views render the same four metrics from one summary', async () => {
+  const h = harness();
+  h.eval('qualityData = ' + JSON.stringify(qOverview()));
+  await h.ctx.loadProxies(true);
+  const html = h.el('proxySlots').innerHTML;
+  assert.match(html, /pq-table-wrap/);
+  assert.match(html, /pq-cards/);
+  const card = html.slice(html.indexOf('pq-cards'));
+  for (const v of ['86', '33.55', '5/5', '203.0.113.11', '全部成功']) assert.ok(card.includes(v), v);
+  h.eval("qualityLayout = 'card'");
+  h.ctx.renderProxySlots();
+  assert.ok(h.el('proxySlots').className.includes('pq-layout-card'));
+  h.eval("qualityLayout = 'auto'");
+});
+
+test('selection summary is a frozen set and submits exact targets with profile version and operation id', async () => {
+  const h = harness();
+  h.eval('qualityData = ' + JSON.stringify(qOverview()));
+  await h.ctx.loadProxies(true);
+  h.ctx.pqToggleSelect('slot-1', true);
+  assert.match(h.el('pqSelNote').textContent, /已选 1 条/);
+  assert.match(h.el('pqBudgetNote').textContent, /2 MiB/);
+  h.api(async (route, opts) => {
+    h.calls.push({ route, method: opts?.method || 'GET', body: opts?.body ? JSON.parse(opts.body) : null });
+    if (route === 'proxy-quality/jobs') return { job_id: 'job-1', state: 'queued', total: 1, cursor: 0 };
+    if (route === 'proxy-quality/overview') return qOverview();
+    if (route === 'proxies') return fixture();
+    return {};
+  });
+  await h.ctx.pqStartBatch('standard');
+  const job = h.calls.find(c => c.route === 'proxy-quality/jobs');
+  assert.ok(job);
+  assert.equal(job.body.mode, 'standard');
+  assert.equal(job.body.profile_version, 'demo-v1');
+  assert.deepEqual(job.body.targets, [{ id: 'slot-1', generation: 3 }]);
+  assert.equal(job.body.download, true);
+  assert.match(job.body.operation_id, /^panel-/);
+  assert.equal(h.eval('qualityJob.job_id'), 'job-1');
+  assert.equal(h.eval('qualityJob.state'), 'queued');
+});
+
+test('deep mode and over-100MiB plans ask for one aggregate confirmation and decline sends nothing', async () => {
+  const h = harness();
+  h.eval('qualityData = ' + JSON.stringify(qOverview()));
+  await h.ctx.loadProxies(true);
+  h.ctx.pqToggleSelect('slot-1', true);
+  h.api(async (route, opts) => { h.calls.push({ route, method: opts?.method, body: opts?.body ? JSON.parse(opts.body) : null }); if (route === 'proxy-quality/jobs') return { job_id: 'job-x', state: 'queued', total: 1 }; return {}; });
+  h.ctx.confirm = m => { h.confirms.push(m); return false; };
+  await h.ctx.pqStartBatch('deep');
+  assert.equal(h.calls.some(c => c.route === 'proxy-quality/jobs'), false);
+  assert.match(h.confirms[0], /深度检测/);
+  h.ctx.confirm = m => { h.confirms.push(m); return true; };
+  await h.ctx.pqStartBatch('deep');
+  assert.equal(h.calls.some(c => c.route === 'proxy-quality/jobs'), true);
+  assert.equal(h.eval('qualityJob.job_id'), 'job-x');
+});
+
+test('job polling merges cursor deltas by item id and stops at a terminal state', async () => {
+  const h = harness();
+  h.eval('qualityData = ' + JSON.stringify(qOverview()));
+  await h.ctx.loadProxies(true);
+  h.eval('qualityJob = ' + JSON.stringify({ job_id: 'j1', state: 'running', mode: 'standard', total: 2, completed: 0, failed: 0, skipped: 0, canceled: 0, running: 1, queued: 1, cursor: 5, items: [] }));
+  let step = 0;
+  h.api(async (route, opts) => {
+    h.calls.push({ route, method: opts?.method || 'GET' });
+    if (route.indexOf('proxy-quality/jobs/j1') === 0) {
+      step++;
+      return step === 1
+        ? { state: 'running', completed: 1, cursor: 9, items: [{ id: 'slot-1', generation: 3, state: 'completed', report_id: 'r1' }] }
+        : { state: 'completed', completed: 2, failed: 0, cursor: 10, items: [{ id: 'slot-1', generation: 3, state: 'completed' }, { id: 'slot-2', generation: 3, state: 'completed' }] };
+    }
+    if (route === 'proxy-quality/overview') return qOverview();
+    if (route === 'proxies') return fixture();
+    return {};
+  });
+  await h.ctx.pqPollJob();
+  assert.equal(h.eval('qualityJob.completed'), 1);
+  assert.equal(h.eval('qualityJob.items.length'), 1);
+  assert.equal(h.eval('qualityJob.cursor'), 9);
+  assert.ok(h.calls.some(c => c.route === 'proxy-quality/jobs/j1?after=5'));
+  await h.ctx.pqPollJob();
+  assert.equal(h.eval('qualityJob.state'), 'completed');
+  assert.equal(h.eval('qualityJob.completed'), 2);
+  assert.equal(h.eval('qualityJob.items.length'), 2);
+});
+
+test('active job in overview is adopted after reload and cancel posts the job id', async () => {
+  const h = harness();
+  const q = qOverview({ active_jobs: [{ job_id: 'j9', state: 'running', mode: 'standard', total: 3, completed: 1, running: 1, queued: 1, cursor: 12, items: [] }] });
+  h.eval('qualityData = ' + JSON.stringify(q));
+  await h.ctx.loadProxies(true);
+  h.ctx.pqAdoptActiveJob();
+  assert.equal(h.eval('qualityJob.job_id'), 'j9');
+  assert.equal(h.eval('qualityJob.cursor'), 12);
+  h.api(async (route, opts) => { h.calls.push({ route, method: opts?.method, body: opts?.body }); if (route.indexOf('/cancel') > 0) return { state: 'canceling' }; return {}; });
+  await h.ctx.pqCancelJob();
+  assert.ok(h.calls.some(c => c.route === 'proxy-quality/jobs/j9/cancel' && c.method === 'POST'));
+  assert.equal(h.eval('qualityJob.state'), 'canceling');
+});
+
+test('empty slot list and empty filter render dedicated empty states without throwing', async () => {
+  const h = harness();
+  const d = fixture(); d.slots = []; h.setData(d);
+  await h.ctx.loadProxies(true);
+  assert.match(h.el('proxySlots').innerHTML, /暂无代理槽/);
+  h.setData(fixture());
+  h.eval('qualityData = ' + JSON.stringify(qOverview()));
+  await h.ctx.loadProxies(true);
+  h.eval("qualityFilter.q = 'zzz-no-match'");
+  h.ctx.renderProxySlots();
+  assert.match(h.el('proxySlots').innerHTML, /当前筛选没有匹配/);
+  assert.match(h.el('pqSummary').innerHTML, /筛选 <b>0<\/b>/);
+  h.eval("qualityFilter.q = ''");
+});
+
+test('drawer opens with overview metrics, switches tabs and loads report detail with peer reports', async () => {
+  const h = harness();
+  h.eval('qualityData = ' + JSON.stringify(qOverview()));
+  await h.ctx.loadProxies(true);
+  h.api(async (route, opts) => {
+    h.calls.push({ route, method: opts?.method || 'GET' });
+    if (route.indexOf('proxy-quality/reports/') === 0) return Object.assign(qReport({ samples: [{ index: 0, stage: 'echo', code: '', http_status: 200, elapsed_ms: 42, ip: '203.0.113.11', ok: true }], peer_reports: [qReport({ report_id: 'rp', node_id: 'jp', success: 4 })] }));
+    if (route.indexOf('proxy-quality/slots/') === 0) return { reports: [qReport(), qReport({ report_id: 'r2', latency_ms: { median: 426, mad: 93 } })], next_cursor: '' };
+    if (route === 'proxies') return fixture();
+    return {};
+  });
+  h.ctx.openProxyDrawer('slot-1');
+  assert.match(h.el('pqDrawerBody').innerHTML, /核心指标/);
+  assert.match(h.el('pqDrawerBody').innerHTML, /86/);
+  await h.ctx.pqLoadReportDetail('r1');
+  h.ctx.setQualityDrawerTab('samples');
+  assert.match(h.el('pqDrawerBody').innerHTML, /逐样本明细/);
+  assert.match(h.el('pqDrawerBody').innerHTML, /同轮辅节点/);
+  h.ctx.setQualityDrawerTab('history');
+  await h.ctx.pqLoadDrawerHistory();
+  assert.match(h.el('pqDrawerBody').innerHTML, /报告对比|历史|24h/);
+  h.ctx.setQualityDrawerTab('accounts');
+  assert.match(h.el('pqDrawerBody').innerHTML, /alice|暂无账号/);
+  h.ctx.closeProxyDrawer();
+});
+
+test('drawer Escape path restores focus and close clears drawer state', () => {
+  const h = harness();
+  let focused = false;
+  h.ctx.document.activeElement = { focus() { focused = true; } };
+  h.ctx.openProxyDrawer('slot-1');
+  assert.ok(h.eval('qualityDrawer'));
+  h.ctx.closeProxyDrawer();
+  assert.equal(h.eval('qualityDrawer'), null);
+  assert.equal(focused, true);
+});
+
+test('report compare shows latency, speed, success deltas and exit change', () => {
+  const h = harness();
+  const a = qReport();
+  const b = qReport({ report_id: 'r2', latency_ms: { median: 426, mad: 93 }, download: { state: 'ok', mbps: 6.2, elapsed_ms: 900 }, success: 4, attempted: 5, quality: { score: 63, grade: 'D', parts: {}, missing: [] }, exits: [{ ip: '203.0.113.99', count: 4 }] });
+  const html = h.ctx.pqCompareReportsHTML(a, b);
+  assert.match(html, /86/);
+  assert.match(html, /426/);
+  assert.match(html, /340/);
+  assert.match(html, /33\.55/);
+  assert.match(html, /6\.20/);
+  assert.match(html, /出口变化/);
+  assert.match(html, /203\.0\.113\.99/);
+  assert.match(html, /-20 个百分点/);
+  assert.match(h.ctx.pqCompareReportsHTML(a, qReport({node_id:'peer'})), /请选择同代际/);
+  const sparse = qReport({exits: [{ip: '203.0.113.99', count: 1}, {ip: '2001:db8::1', count: 4}]});
+  assert.doesNotMatch(h.ctx.pqExitChangeText(a, sparse), /出口未变|→/);
+  assert.match(h.ctx.pqExitChangeText(a, sparse), /IPv4 同族样本不足.*IPv6 同族样本不足/);
+});
+
+test('selected slot comparison uses current complete reports and ignores old generations, without sending jobs', async () => {
+  const h = harness(), data = fixture(), q = qOverview();
+  data.slots.push({...data.slots[0], id:'slot-2', name:'Exit B', transport_generation:4});
+  q.slot_summaries['slot-2'] = {generation:3, latest:qReport({slot_id:'slot-2', latency_ms:{median:777}})};
+  q.slot_summaries['slot-1'].last_attempt = qReport({run_seq:2, state:'canceled',verdict:'inconclusive', attempted:1});
+  h.setData(data);
+  h.eval('qualityData = ' + JSON.stringify(q) + '; qualitySelected = new Set(["slot-1","slot-2"])');
+  await h.ctx.loadProxies(true);
+  const html = h.ctx.pqSlotComparisonHTML();
+  assert.match(html, /Exit A.*33\.55 Mbps.*Exit B.*暂无可比报告/);
+  assert.doesNotMatch(html, /777/);
+  assert.match(h.el('proxySlots').innerHTML, /最近尝试：已取消/);
+  assert.equal(h.calls.filter(c=>c.route==='proxy-quality/jobs').length,0);
+});
+
+test('trend points use real times, never substitute zeros or mix quick checks with scored reports', () => {
+  const h = harness();
+  const older = qReport({finished_at:new Date(Date.now()-60000).toISOString(),download:{state:'timeout'}});
+  const html = h.ctx.pqTrendHTML([qReport(), qReport({mode:'quick'}), qReport({node_id:'other'}), older]);
+  assert.match(html, /2 份完整报告/);
+  assert.equal((html.match(/<circle /g) || []).length, 4);
+  assert.doesNotMatch(html, /下载 Mbps|NaN|Infinity/);
+});
+
+test('history cursor appends older reports and preserves comparison selection', async () => {
+  const h = harness();
+  h.eval('qualityData = ' + JSON.stringify(qOverview()));
+  await h.ctx.loadProxies(true);
+  h.eval("qualityDrawer = {slotId:'slot-1',tab:'history',historyWindow:'7d',history:null,compare:[]}");
+  h.api(async route => route.includes('cursor=abc%2B1') ?
+    {reports: [qReport({report_id:'r2'})], next_cursor:''} : {reports:[qReport()], next_cursor:'abc+1'});
+  await h.ctx.pqLoadDrawerHistory();
+  assert.match(h.el('pqDrawerBody').innerHTML, /加载更多报告/);
+  h.eval("qualityDrawer.compare = ['r1']");
+  await h.ctx.pqLoadDrawerHistory(true);
+  assert.equal(h.eval("qualityDrawer.history.map(r=>r.report_id).join(',')"), 'r1,r2');
+  assert.equal(h.eval('qualityDrawer.compare[0]'), 'r1');
+  assert.doesNotMatch(h.el('pqDrawerBody').innerHTML, /加载更多报告/);
+});
+
+test('settings load, dirty guard, and PUT omits revision but sends expected_revision and operation_id', async () => {
+  const h = harness();
+  h.eval('qualityData = ' + JSON.stringify(qOverview()));
+  await h.ctx.loadProxies(true);
+  const settings = { revision: 4, enabled: false, interval_minutes: 30, targets: ['slot-1'], daily_standard: true, daily_hour_utc: 3, daily_mib: 500, primary_node: 'hk', download: true };
+  h.api(async (route, opts) => {
+    h.calls.push({ route, method: opts?.method || 'GET', body: opts?.body ? JSON.parse(opts.body) : null });
+    if (route === 'proxy-quality/settings' && (opts?.method || 'GET') === 'GET') return settings;
+    if (route === 'proxy-quality/settings' && opts?.method === 'PUT') return { revision: 5 };
+    if (route === 'proxy-quality/overview') return qOverview();
+    if (route === 'proxies') return fixture();
+    return {};
+  });
+  await h.ctx.loadQualitySettings();
+  assert.equal(h.el('pqSetEnabled').checked, false);
+  assert.equal(h.el('pqSetInterval').value, 30);
+  assert.equal(h.el('pqSetPrimaryNode').value, 'hk');
+  h.el('pqSetEnabled').checked = true;
+  h.el('pqSetInterval').value = '15';
+  await h.ctx.pqSaveSettings();
+  const put = h.calls.find(c => c.method === 'PUT' && c.route === 'proxy-quality/settings');
+  assert.ok(put);
+  assert.equal('revision' in put.body, false);
+  assert.equal(put.body.expected_revision, 4);
+  assert.ok(put.body.operation_id);
+  assert.equal(put.body.interval_minutes, 15);
+  assert.deepEqual(put.body.targets, ['slot-1']);
+  assert.equal(put.body.enabled, true);
+});
+
+test('settings validation blocks enabled with no targets and keeps inputs after conflict', async () => {
+  const h = harness();
+  h.eval('qualityData = ' + JSON.stringify(qOverview()));
+  await h.ctx.loadProxies(true);
+  const settings = { revision: 4, enabled: false, interval_minutes: 30, targets: [], daily_standard: false, daily_hour_utc: 0, daily_mib: 500, primary_node: 'hk', download: true };
+  h.api(async (route, opts) => {
+    h.calls.push({ route, method: opts?.method || 'GET', body: opts?.body ? JSON.parse(opts.body) : null });
+    if (route === 'proxy-quality/settings' && (opts?.method || 'GET') === 'GET') return settings;
+    if (route === 'proxy-quality/settings' && opts?.method === 'PUT') { const e = new Error('conflict'); e.code = 'quality_conflict'; e.status = 409; throw e; }
+    return {};
+  });
+  await h.ctx.loadQualitySettings();
+  h.el('pqSetEnabled').checked = true;
+  await h.ctx.pqSaveSettings();
+  assert.equal(h.calls.some(c => c.method === 'PUT'), false);
+  assert.match(h.el('pqSetError').textContent, /至少一个槽/);
+  h.ctx.pqToggleSettingTarget('slot-1', true);
+  await h.ctx.pqSaveSettings();
+  assert.equal(h.el('pqSetEnabled').checked, true);
+  assert.match(h.el('pqSetError').textContent, /输入仍保留|版本|冲突/);
+});
+
+test('metadata preview uses overview.metadata_revision and confirm reuses preview_id', async () => {
+  const h = harness();
+  h.eval('qualityData = ' + JSON.stringify(qOverview()));
+  await h.ctx.loadProxies(true);
+  h.api(async (route, opts) => {
+    h.calls.push({ route, method: opts?.method || 'GET', body: opts?.body ? JSON.parse(opts.body) : null });
+    if (route === 'proxy-quality/metadata') return { preview_id: 'pv-1', revision: 3, rows: [{ id: 'slot-1' }] };
+    if (route === 'proxy-quality/overview') return qOverview();
+    return {};
+  });
+  h.el('pqMetaGroup').value = 'Asia2';
+  h.el('pqMetaTags').value = 'a|b';
+  h.el('pqMetaExpires').value = '2027-01-01T00:00:00Z';
+  h.el('pqMetaFixed').value = '203.0.113.11';
+  await h.ctx.pqPreviewSlotMeta('slot-1');
+  const pv = h.calls.find(c => c.route === 'proxy-quality/metadata');
+  assert.equal(pv.body.preview, true);
+  assert.equal(pv.body.expected_revision, 2);
+  assert.deepEqual(pv.body.rows[0].tags, ['a', 'b']);
+  await h.ctx.pqConfirmSlotMeta();
+  const conf = h.calls.filter(c => c.route === 'proxy-quality/metadata')[1];
+  assert.equal(conf.body.preview, false);
+  assert.equal(conf.body.preview_id, 'pv-1');
+  assert.equal(conf.body.expected_revision, 2);
+});
+
+test('metadata CSV import rejects duplicate and unknown ids and drives the same preview/confirm flow', async () => {
+  const h = harness();
+  h.eval('qualityData = ' + JSON.stringify(qOverview()));
+  await h.ctx.loadProxies(true);
+  const bad = h.ctx.pqParseMetaCSV('id,group,tags,expires_at\nslot-1,Asia,a|b,\nslot-1,Asia,a,,1.2.3.4\nghost,Asia,a,,1.2.3.4');
+  assert.match(bad.errors.join(' '), /重复/);
+  assert.match(bad.errors.join(' '), /未知槽 ID/);
+  assert.equal(bad.rows.length, 1);
+  const good = h.ctx.pqParseMetaCSV('id,group,tags,expires_at\nslot-1,Asia,a|b,2027-01-01T00:00:00Z');
+  assert.equal(good.errors.length, 0);
+  assert.deepEqual(JSON.parse(JSON.stringify(good.rows[0])), { id: 'slot-1', group: 'Asia', tags: ['a', 'b'], expires_at: '2027-01-01T00:00:00Z', fixed_ips: [] });
+  h.api(async (route, opts) => { h.calls.push({ route, method: opts?.method || 'GET', body: opts?.body ? JSON.parse(opts.body) : null }); if (route === 'proxy-quality/metadata') return { preview_id: 'pv-import', revision: 3, rows: good.rows }; return {}; });
+  h.el('pqMetaCsv').value = 'id,group,tags,expires_at\nslot-1,Asia,a|b,2027-01-01T00:00:00Z';
+  await h.ctx.pqPreviewMetaImport();
+  assert.equal(h.el('pqMetaImportConfirm').disabled, false);
+  await h.ctx.pqConfirmMetaImport();
+  assert.ok(h.calls.some(c => c.route === 'proxy-quality/metadata' && c.body.preview === false && c.body.preview_id === 'pv-import'));
+});
+
+test('bulk proxy management previews then confirms with preview_id and blocks confirm when blocked', async () => {
+  const h = harness();
+  h.eval('qualityData = ' + JSON.stringify(qOverview()));
+  await h.ctx.loadProxies(true);
+  h.ctx.pqToggleSelect('slot-1', true);
+  h.el('pqBulkAction').value = 'disable';
+  let blocked = false;
+  h.api(async (route, opts) => {
+    h.calls.push({ route, method: opts?.method || 'GET', body: opts?.body ? JSON.parse(opts.body) : null });
+    if (route === 'proxies/bulk') return blocked ? { preview_id: 'bp-1', revision: 7, affected: 1, bindings: 2, blocked: [{ id: 'slot-1', code: 'has_bindings' }] } : { preview_id: 'bp-1', revision: 7, affected: 1, bindings: 2, blocked: [] };
+    if (route === 'proxy-quality/overview') return qOverview();
+    if (route === 'proxies') return fixture();
+    return {};
+  });
+  blocked = true;
+  await h.ctx.pqBulkPreviewNow();
+  assert.equal(h.el('pqBulkConfirmBtn').disabled, true);
+  assert.match(h.el('pqBulkPreview').innerHTML, /阻塞/);
+  blocked = false;
+  await h.ctx.pqBulkPreviewNow();
+  assert.equal(h.el('pqBulkConfirmBtn').disabled, false);
+  await h.ctx.pqBulkConfirmNow();
+  const confirm = h.calls.filter(c => c.route === 'proxies/bulk').pop();
+  assert.equal(confirm.body.preview, false);
+  assert.equal(confirm.body.preview_id, 'bp-1');
+  assert.equal(confirm.body.action, 'disable');
+  assert.deepEqual(confirm.body.ids, ['slot-1']);
+  assert.equal(confirm.body.expected_revision, 7);
+  assert.ok(confirm.body.operation_id);
+});
+
+test('CSV export escapes formulas, masks exit IPs by default and includes full IPs only when asked', async () => {
+  const h = harness();
+  const q = qOverview();
+  q.slot_summaries['slot-1'].metadata.group = '=HYPERLINK("x")';
+  h.eval('qualityData = ' + JSON.stringify(q));
+  await h.ctx.loadProxies(true);
+  const masked = h.ctx.pqExportCSV(false);
+  assert.match(masked, /^slot_id,name,generation/);
+  assert.match(masked, /203\.0\.113\.x/);
+  assert.doesNotMatch(masked, /203\.0\.113\.11/);
+  assert.ok(masked.indexOf("'=HYPERLINK") >= 0, 'formula prefixed');
+  const full = h.ctx.pqExportCSV(true);
+  assert.match(full, /203\.0\.113\.11/);
+  assert.equal(h.ctx.pqCSVField('a,b'), '"a,b"');
+  assert.equal(h.ctx.pqCSVField('say "hi"'), '"say ""hi"""');
+});
+
+test('quality disabled keeps legacy list and CRUD usable and explains missing capability', async () => {
+  const h = harness();
+  const q = qOverview({ capabilities: { enabled: false, deep: false, download: false, geo: false }, slot_summaries: {}, groups: [], alerts: [] });
+  h.eval('qualityData = ' + JSON.stringify(q));
+  await h.ctx.loadProxies(true);
+  h.ctx.renderQualityAll();
+  assert.equal(h.el('pqDisabled').hidden, false);
+  assert.match(h.el('pqDisabled').textContent, /质量检测未启用/);
+  assert.equal(h.el('pqRunBtn').disabled, true);
+  assert.match(h.el('proxySlots').innerHTML, /Exit A/);
+  await h.ctx.proxySlotAction('toggle', 'slot-1');
+  assert.equal(h.calls.some(c => c.method === 'PATCH'), true);
+});
+
+test('quality overview 404 leaves the legacy proxy page working with an explanation', async () => {
+  const h = harness();
+  h.api(async (route, opts) => {
+    h.calls.push({ route, method: opts?.method || 'GET' });
+    if (route === 'proxy-quality/overview') { const e = new Error('not found'); e.status = 404; throw e; }
+    if (route === 'proxies') return fixture();
+    return {};
+  });
+  await h.ctx.loadProxies(true);
+  const ok = await h.ctx.loadQuality(true);
+  assert.equal(ok, false);
+  assert.match(h.el('pqSummary').innerHTML, /未启用|不可用/);
+  assert.match(h.el('proxySlots').innerHTML, /Exit A/);
+});
+
+test('alerts render with ack button and ack posts the alert id', async () => {
+  const h = harness();
+  const q = qOverview({ alerts: [{ id: 'a1', slot_id: 'slot-1', code: 'fault', at: new Date().toISOString(), acknowledged: false },
+    { id: 'a2', slot_id: '', code: 'node_anomaly', at: new Date().toISOString(), acknowledged: false }] });
+  h.eval('qualityData = ' + JSON.stringify(q));
+  await h.ctx.loadProxies(true);
+  h.ctx.renderQualityAlerts();
+  assert.equal(h.el('pqAlertsBox').hidden, false);
+  assert.match(h.el('pqAlerts').innerHTML, /data-pqack="a1"/);
+  assert.match(h.el('pqAlerts').innerHTML, /连续多轮代理故障.*检测源异常.*检测节点/);
+  assert.doesNotMatch(h.el('pqAlerts').innerHTML, /显式直连/);
+  h.api(async (route, opts) => { h.calls.push({ route, method: opts?.method || 'GET' }); if (route.indexOf('alerts/a1/ack') > 0) return {}; if (route === 'proxy-quality/overview') return qOverview(); return {}; });
+  await h.ctx.ackQualityAlert('a1');
+  assert.ok(h.calls.some(c => c.route === 'proxy-quality/alerts/a1/ack' && c.method === 'POST'));
+});
+
+test('sorting keeps missing values last in both directions and ties break by slot id', () => {
+  const h = harness();
+  const rows = [
+    { slot: { id: 'b' }, sm: { latest: { latency_ms: { median: 10 } } } },
+    { slot: { id: 'a' }, sm: { latest: { latency_ms: { median: 10 } } } },
+    { slot: { id: 'c' }, sm: { latest: null } },
+    { slot: { id: 'd' }, sm: { latest: { latency_ms: { median: 2 } } } },
+  ];
+  const asc = h.ctx.pqSortRows(rows, 'latency', 1).map(r => r.slot.id);
+  assert.deepEqual(asc, ['d', 'a', 'b', 'c']);
+  const desc = h.ctx.pqSortRows(rows, 'latency', -1).map(r => r.slot.id);
+  assert.deepEqual(desc, ['a', 'b', 'd', 'c']);
+});
+
+test('quality filter narrows rows without touching the selection set', async () => {
+  const h = harness();
+  const d = fixture();
+  d.slots.push(Object.assign({}, d.slots[0], { id: 'slot-2', name: 'Exit B', transport_generation: 4 }));
+  h.setData(d);
+  h.eval('qualityData = ' + JSON.stringify(qOverview()));
+  await h.ctx.loadProxies(true);
+  h.ctx.pqToggleSelect('slot-1', true);
+  h.eval("qualityFilter.q = 'Exit B'");
+  h.ctx.renderProxySlots();
+  assert.match(h.el('proxySlots').innerHTML, /Exit B/);
+  assert.doesNotMatch(h.el('proxySlots').innerHTML, /Exit A/);
+  assert.match(h.el('pqSelNote').textContent, /已选 1 条 · 含隐藏 1 条/);
+  h.eval("qualityFilter.q = ''");
+});
+
+test('drawer shows quick sample, last attempt and shared-exit group separately from the scored report', async () => {
+  const h = harness();
+  const q = qOverview();
+  q.slot_summaries['slot-1'].quick = qReport({ report_id: 'rq', mode: 'quick', latency_ms: { median: 55, mad: null } });
+  q.slot_summaries['slot-1'].last_attempt = qReport({ report_id: 'ra', verdict: 'inconclusive' });
+  q.groups = [{ ip: '203.0.113.11', ids: ['slot-1', 'slot-2'] }];
+  h.eval('qualityData = ' + JSON.stringify(q));
+  await h.ctx.loadProxies(true);
+  h.ctx.openProxyDrawer('slot-1');
+  const html = h.el('pqDrawerBody').innerHTML;
+  assert.match(html, /快速抽检/);
+  assert.match(html, /55/);
+  assert.match(html, /共用出口/);
+  assert.match(html, /slot-2/);
+});
+test('quality stable intent after uncertain response and guard against double click', async () => {
+  const h=harness(); h.eval('qualityData = '+JSON.stringify(qOverview())); await h.ctx.loadProxies(true);
+  const ids=[]; let reject;
+  h.api(async(route,opts)=>{ ids.push(JSON.parse(opts.body).operation_id); if (ids.length === 1) return new Promise((_,bad)=>{reject=bad;}); return {job_id:'recovered',state:'queued'}; });
+  const one=h.ctx.pqStartBatch('standard'); await h.ctx.pqStartBatch('standard');
+  assert.equal(ids.length,1); reject(new Error('offline')); await one;
+  await h.ctx.pqStartBatch('standard'); assert.equal(ids.length,2); assert.equal(ids[0],ids[1]);
+});
+test('quality page bounds preserve selected targets, full filtered budget and CSV scope',async()=>{
+  const h=harness(); h.eval('qualityData = '+JSON.stringify(qOverview())); await h.ctx.loadProxies(true);
+  h.eval(`proxyData.slots = Array.from({length:52},(_,i)=>({...proxyData.slots[0],id:'slot-'+(i+1),enabled:true}));renderProxySlots()`);
+  assert.equal(h.ctx.pqSelectionIds().length,52);h.el('pqNext').onclick();h.ctx.pqSelectAllVisible(true);
+  assert.equal(h.ctx.pqSelectionIds().length,25); assert.equal(h.ctx.pqSelectionIds()[0].slot.id,'slot-26');h.el('pqNext').onclick();
+  assert.match(h.el('pqSelNote').textContent,/隐藏 25/);assert.equal(h.ctx.pqSelectionIds().length,25);
+  assert.ok(h.ctx.pqParseMetaCSV('slot-1,a,b,,1.2.3.4').errors.length);
+});
+
+test('domestic measurements separate Baidu, exit lookup and manual Tencent download', async () => {
+  const h = harness();
+  const node_id = 'cn-baidu-v1';
+  const data = qOverview({capabilities:{domestic:true,enabled:true,download:true,deep:false,geo:false},nodes:[{id:node_id,region:'国内 · 百度'}]});
+  const sm = data.slot_summaries['slot-1'];
+  sm.latest = null;
+  sm.quick = qReport({node_id, run_seq:3, mode:'quick', download:{state:'disabled'}, quality:{}, exits:[{ip:'203.0.113.11',location_hint:'中国 浙江',source:'IPIP',count:1}]});
+  const picker = h.el('pqMode');
+  picker.options = ['quick','standard','deep'].map(value=>({value}));
+  h.eval('qualityData = ' + JSON.stringify(data));
+  await h.ctx.loadProxies(true);
+  assert.equal(picker.value,'quick');
+  assert.equal(picker.options[2].disabled,true);
+  assert.match(h.el('pqBudgetNote').textContent,/百度 5 次，IPIP 查出口 1 次/);
+  assert.doesNotMatch(h.el('pqBudgetNote').textContent,/腾讯云/);
+  assert.match(h.el('proxySlots').innerHTML,/中国 浙江/);
+  picker.value='standard'; h.ctx.renderQualitySelection();
+  assert.match(h.el('pqBudgetNote').textContent,/腾讯云下载 2 MiB/);
+  h.ctx.openProxyDrawer('slot-1');
+  assert.match(h.el('pqDrawerBody').innerHTML,/不能证明百度或腾讯云/);
+  assert.doesNotMatch(h.el('pqDrawerBody').innerHTML,/data-pqact="use-exits"/);
+  sm.latest=qReport({node_id,run_seq:1});
+  assert.match(h.ctx.pqLastAttemptTag(sm),/快速.*主列为完整检测/);
+  h.eval("qualitySettings = {interval_minutes:30,daily_standard:true,targets:['slot-1'],daily_mib:30}; pqFillSettings()");
+  assert.equal(h.el('pqSetDailyStandard').disabled,true);
+  assert.equal(Number(h.el('pqSetInterval').value),60);
+  assert.match(h.el('pqSetEstimate').textContent,/144 次轻量请求、0 MiB/);
+});

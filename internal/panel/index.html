@@ -637,6 +637,129 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   #proxyVeil .grid2 { grid-template-columns: minmax(0,1fr); }
 }
 
+
+/* ── 代理池 · 质量视图（T04）────────────────────────────────────────── */
+.pq-details { margin-top: 4px; font-size: 12px; }
+.pq-details summary { cursor: pointer; color: var(--ink-3); }
+.pq-tabsbar { display: flex; align-items: center; gap: 12px; margin: 0 0 14px; flex-wrap: wrap; }
+.pq-tabsbar .note { color: var(--ink-3); font-size: 12px; }
+.pq-disabled { border-left-color: var(--warn); background: var(--warn-soft); margin-bottom: 14px; }
+.pq-summary { display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: baseline; padding: 10px 14px; margin-bottom: 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; font-size: 12.5px; color: var(--ink-2); }
+.pq-summary .pq-s i { font-style: normal; color: var(--ink-3); margin-right: 4px; }
+.pq-summary b { font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--ink); font-weight: 600; }
+.pq-summary b.ok { color: var(--ok); }
+.pq-summary b.warn { color: var(--warn); }
+.pq-summary b.bad { color: var(--bad); }
+.pq-summary .pq-sf { padding-left: 10px; border-left: 1px solid var(--line); }
+.pq-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin: 0 0 10px; }
+.pq-toolbar input[type=search] { flex: 1 1 220px; width: auto; min-width: 0; }
+.pq-toolbar select { width: auto; }
+.pq-batchbar { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; padding: 9px 11px; border: 1px dashed var(--line); border-radius: 9px; margin: 0 0 8px; }
+.pq-batchbar .pq-check, .pq-inline { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; color: var(--ink-2); white-space: nowrap; }
+.pq-batchbar select { width: auto; }
+.pq-pager { display:flex; justify-content:flex-end; align-items:center; flex-wrap:wrap; gap:8px; padding:12px; }
+.pq-pager select { width:auto; }
+#pqMobileRun { display:none; }
+#pqMetaImportPreview { white-space:pre-wrap; overflow:auto; max-height:150px; overflow-wrap:anywhere; }
+.pq-bulk-preview { min-height: 18px; }
+.pq-bulk-preview .pq-blocked { color: var(--bad); }
+.pq-jobbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 8px 0 10px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-2); font-size: 12.5px; }
+.pq-jobbar .pq-jobtext { flex: 1; min-width: 180px; }
+.pq-jobbar b { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.pq-table { min-width: 1020px; }
+.pq-table th { padding: 8px 10px; }
+.pq-table td { padding: 9px 10px; }
+.pq-table .pq-ck { width: 30px; padding-right: 0; }
+.pq-table .pq-ck input { margin: 0; }
+.pq-sortbtn { border: none; background: none; padding: 0; color: inherit; font: inherit; cursor: pointer; }
+.pq-sortbtn:hover { color: var(--accent); }
+.pq-name { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.pq-link { border: none; background: none; padding: 0; font: inherit; font-weight: 600; color: var(--ink); cursor: pointer; text-align: left; }
+.pq-link:hover { color: var(--accent); }
+.pq-exit-main { font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; }
+.pq-mcell { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pq-mcell .pq-big { font-size: 15px; font-weight: 620; letter-spacing: -.01em; }
+.pq-mcell .pq-big i { font-style: normal; font-size: 10.5px; color: var(--ink-3); font-weight: 400; margin-left: 2px; }
+.pq-mcell .pq-sub { display: block; font-size: 11px; color: var(--ink-3); }
+.pq-mute { color: var(--ink-3); }
+.pq-grade { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 6px; font: 700 12px var(--mono); }
+.pq-g-a { background: var(--ok-soft); color: var(--ok); }
+.pq-g-b { background: var(--ok-soft); color: var(--ok); }
+.pq-g-c { background: var(--warn-soft); color: var(--warn); }
+.pq-g-d { background: var(--warn-soft); color: var(--warn); }
+.pq-g-e { background: var(--warn-soft); color: var(--warn); }
+.pq-g-f { background: var(--bad-soft); color: var(--bad); }
+.pq-score { font-family: var(--mono); font-size: 15px; }
+.pq-acts { display: flex; align-items: center; gap: 5px; justify-content: flex-end; white-space: nowrap; }
+.pq-more { position: relative; display: inline-block; }
+.pq-more summary { list-style: none; cursor: pointer; padding: 3.5px 8px; border: 1px solid var(--line); border-radius: 6px; font-size: 12.5px; }
+.pq-more summary::-webkit-details-marker { display: none; }
+.pq-more .pq-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 5; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 5px; display: flex; flex-direction: column; gap: 4px; min-width: 120px; box-shadow: var(--shadow); }
+.pq-cards { display: none; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; padding: 12px 14px 16px; }
+.pq-card { border: 1px solid var(--line); border-radius: 10px; padding: 12px; min-width: 0; background: var(--surface); }
+.pq-card header { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 0 0 8px; border: 0; }
+.pq-card .pq-card-m4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; border-top: 1px solid var(--line-soft); padding-top: 8px; }
+.pq-card .pq-card-m4 .k { display: block; font-size: 10.5px; color: var(--ink-3); }
+.pq-card .pq-card-m4 b { display: block; font: 600 14px/1.25 var(--mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.pq-card .pq-card-m4 .s { display: block; font-size: 10.5px; color: var(--ink-3); overflow-wrap: anywhere; }
+.pq-card .pq-card-exit { margin-top: 8px; overflow-wrap: anywhere; }
+.pq-card footer { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+#proxySlots.pq-layout-card .pq-cards { display: grid; }
+#proxySlots.pq-layout-card .pq-table-wrap { display: none; }
+#proxySlots.pq-layout-table .pq-cards { display: none; }
+#proxySlots.pq-layout-table .pq-table-wrap { display: block; }
+/* 抽屉（640px，窄屏全屏） */
+.pq-drawer-veil.on { justify-content: flex-end; padding: 0; }
+.pq-drawer { width: 640px; max-width: 100vw; height: 100vh; background: var(--surface); border-left: 1px solid var(--line); display: flex; flex-direction: column; box-shadow: -24px 0 64px -30px rgba(0,0,0,.6); }
+.pq-drawer-head { display: flex; align-items: flex-start; gap: 10px; padding: 16px 18px 10px; border-bottom: 1px solid var(--line-soft); }
+.pq-drawer-head h3 { font-size: 15px; font-weight: 620; }
+.pq-drawer-tabs { margin: 10px 18px 0; align-self: flex-start; }
+.pq-drawer-body { padding: 14px 18px 24px; overflow: auto; flex: 1; min-height: 0; }
+.pq-dsec { margin-bottom: 18px; }
+.pq-dsec h4 { font-size: 12.5px; font-weight: 600; color: var(--ink-2); margin-bottom: 8px; }
+.pq-dm4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.pq-dm4 > div { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; min-width: 0; }
+.pq-dm4 .k { display: block; font-size: 10.5px; color: var(--ink-3); }
+.pq-dm4 b { font: 600 18px/1.2 var(--mono); font-variant-numeric: tabular-nums; }
+.pq-dm4 .u { font-size: 10px; color: var(--ink-3); margin-left: 2px; }
+.pq-dm4 i { display: block; font-style: normal; font-size: 11px; color: var(--ink-3); overflow-wrap: anywhere; }
+.pq-parts { list-style: none; display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12px; }
+.pq-parts li span { color: var(--ink-3); margin-right: 4px; }
+.pq-parts li b { font-family: var(--mono); }
+.pq-parts li i { font-style: normal; color: var(--ink-3); }
+.pq-exits, .pq-samples, .pq-cmptable { width: 100%; border-collapse: collapse; font-size: 12px; }
+.pq-exits th, .pq-exits td, .pq-samples th, .pq-samples td, .pq-cmptable th, .pq-cmptable td { padding: 5px 6px; border-bottom: 1px solid var(--line-soft); text-align: left; }
+.pq-samples tr.bad td { color: var(--bad); }
+.pq-histlist { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; }
+.pq-hist { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; padding: 5px 6px; border: 1px solid var(--line-soft); border-radius: 6px; font-size: 12px; }
+.pq-cmp { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
+.pq-drawer-body .pq-dsec, .pq-cmp { overflow-x: auto; overflow-wrap: anywhere; }
+.pq-dm4 b, .pq-drawer-body .pq-exits .num { white-space: normal; overflow-wrap: anywhere; }
+.pq-trend { display: grid; grid-template-columns: 74px 1fr 84px; align-items: center; gap: 8px; margin: 6px 0; font-size: 12px; }
+.pq-trend svg { width: 100%; height: 44px; border-bottom: 1px solid var(--line); color: var(--accent); }
+.pq-trend span:last-child { text-align: right; font-family: var(--mono); }
+.pq-peer { padding: 4px 0; border-bottom: 1px solid var(--line-soft); font-size: 12px; }
+.pq-acct { padding: 6px 0; border-bottom: 1px solid var(--line-soft); }
+.pq-target { display: inline-flex; align-items: center; gap: 5px; margin: 2px 12px 4px 0; font-size: 12.5px; }
+.pq-targets { margin: 4px 0 8px; }
+.pq-alert { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; padding: 6px 0; border-bottom: 1px solid var(--line-soft); font-size: 12.5px; }
+#pqMetaCsv { width: 100%; font: 12px/1.5 var(--mono); background: var(--surface-2); color: var(--ink); border: 1px solid var(--line); border-radius: 7px; padding: 8px; resize: vertical; }
+@media (max-width: 760px) {
+  #proxySlots .pq-cards { display: grid; }
+  #proxySlots .pq-table-wrap { display: none; }
+  .pq-toolbar select { flex: 1 1 120px; }
+  #pqPaneList { padding-bottom:calc(90px + env(safe-area-inset-bottom)); }
+  #pqMobileRun { position:fixed; left:0; right:0; bottom:0; z-index:5; display:flex; gap:8px; align-items:center; justify-content:space-between; padding:10px 14px calc(10px + env(safe-area-inset-bottom)); border-top:1px solid var(--line); background:var(--surface); }
+  #pqMobileRun button { flex:none; }
+  #pqMobileText { font-size:12px; line-height:1.5; overflow-wrap:anywhere; }
+  #pqRunBtn { display:none; }
+  .pq-drawer { width: 100vw; border-left: 0; }
+  .pq-dm4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pq-card .pq-card-m4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pq-card .pq-card-m4 b { font-size: 13px; }
+  .pq-summary { gap: 4px 12px; }
+}
+
 </style>
 </head>
 <body>
@@ -664,7 +787,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         模型与档位</a></li>
       <li><a href="#proxies" data-view="proxies">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="5" width="4" height="6" rx="1"/><rect x="10.5" y="5" width="4" height="6" rx="1"/><path d="M5.5 8h5M8 3v10"/></svg>
-        账号代理</a></li>
+        代理池</a></li>
       <li><a href="#config" data-view="config">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.6v1.9M8 12.5v1.9M1.6 8h1.9M12.5 8h1.9M3.5 3.5l1.3 1.3M11.2 11.2l1.3 1.3M12.5 3.5l-1.3 1.3M4.8 11.2l-1.3 1.3"/></svg>
         配置</a></li>
@@ -949,32 +1072,159 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 
     <!-- Account-scoped server egress, never browser-network configuration. -->
     <section class="view" id="view-proxies" hidden>
-      <div class="box"><div class="proxy-notice">
-        <strong>固定出口 · 故障即停</strong><br>绑定账号的服务端请求统一使用所选槽；代理停用、认证或网络故障时停止发送，不回退直连、不借用其他槽。
-        <br>代理槽 ≠ 独立公网 IP：不同槽可能共用出口。检测仅反映检测时刻，不代表登录成功或账号限制解除。
-        <br>首版仅覆盖常驻 Panel 服务。绑定后请用面板 / API 维护；独立 login / signin / credit CLI 和 Python / shell 脚本尚未继承代理，暂勿用于绑定账号。
-      </div></div>
-      <div class="box">
-        <header><h3>代理槽</h3><span class="grow"></span><span class="note" id="proxyRevision">尚未载入</span><button class="xs" id="btnProxyReload">刷新状态</button><button class="xs primary" id="btnProxyAdd">添加代理槽</button></header>
-        <div class="pad"><p class="hint" id="proxyStatus" role="status">正在载入代理配置</p><div class="proxy-grid" id="proxySlots"></div></div>
+      <div class="proxy-notice">
+        <strong>固定出口 · 故障不转直连</strong><br>绑定账号的服务端请求统一使用所选槽；代理停用、认证或网络故障时停止发送，不回退直连、不借用其他槽。代理槽 ≠ 独立公网 IP：不同槽可能共用出口，检测仅反映检测时刻，不代表登录成功或账号限制解除。
+        <details class="pq-details"><summary>旧 CLI 限制与检测口径</summary><span>首版仅覆盖常驻 Panel 服务。独立 login / signin / credit CLI 和 Python / shell 脚本尚未继承代理，暂勿用于绑定账号。质量检测只提供证据，不改账号、绑定、路由或人工等级。</span></details>
       </div>
-      <div class="box">
-        <header><h3>账号固定绑定</h3><span class="grow"></span><button class="xs" id="btnProxyBindingReset">放弃绑定修改</button></header>
-        <div class="pad"><p class="hint" id="proxyBindingNote"></p><div id="proxyBindings"></div></div>
+
+      <div class="pq-tabsbar">
+        <div class="vtabs" id="pqTabs" role="tablist" aria-label="代理池分区">
+          <button type="button" role="tab" id="pqTabList" data-pqtab="list" class="on" aria-selected="true">代理列表</button>
+          <button type="button" role="tab" id="pqTabBindings" data-pqtab="bindings" aria-selected="false">账号绑定</button>
+          <button type="button" role="tab" id="pqTabMonitor" data-pqtab="monitor" aria-selected="false">监控设置</button>
+        </div>
+        <span class="grow"></span>
+        <span class="note" id="pqAsOf"></span>
       </div>
-      <div class="box">
-        <header><h3>批量分配未绑定账号</h3><span class="hint">先预览，再确认；已有绑定与显式直连保持原样</span></header>
-        <div class="pad">
-          <div class="grid2">
-            <label class="fld"><span class="lb">账号域</span><select id="proxyBatchRealm"><option value="">全部</option><option value="cn">国内版</option><option value="global">国际版</option></select></label>
-            <label class="fld"><span class="lb">限定 UID（可选）</span><input id="proxyBatchUIDs" placeholder="留空为全部；多个 UID 用逗号或空格分隔" autocomplete="off"></label>
+      <div class="proxy-notice pq-disabled" id="pqDisabled" role="status" hidden></div>
+
+      <div id="pqPaneList">
+        <div class="pq-summary" id="pqSummary" role="status">正在载入质量概览…</div>
+
+        <div class="box">
+          <header>
+            <h3>代理槽</h3>
+            <span class="grow"></span>
+            <span class="note" id="proxyRevision">尚未载入</span>
+            <button class="xs" id="btnProxyReload">刷新状态</button>
+            <button class="xs primary" id="btnProxyAdd">添加代理槽</button>
+          </header>
+          <div class="pad">
+            <p class="hint" id="proxyStatus" role="status">正在载入代理配置</p>
+            <div class="pq-toolbar" id="pqToolbar">
+              <input type="search" id="pqSearch" placeholder="搜索名称 / 主机 / 出口 / 标签" aria-label="搜索代理槽" autocomplete="off">
+              <select id="pqStatusFilter" aria-label="按质量状态筛选">
+                <option value="">全部状态</option>
+                <option value="all_passed">全部成功</option>
+                <option value="partial">部分成功</option>
+                <option value="none_passed">全部失败</option>
+                <option value="inconclusive">暂不评级</option>
+                <option value="source_error">检测源异常</option>
+                <option value="untested">未检测</option>
+                <option value="stale">已过期</option>
+                <option value="disabled">停用</option>
+              </select>
+              <select id="pqGradeFilter" aria-label="按等级筛选">
+                <option value="">全部等级</option>
+                <option value="A">A</option><option value="B">B</option><option value="C">C</option>
+                <option value="D">D</option><option value="E">E</option><option value="F">F</option>
+                <option value="none">未评级</option>
+              </select>
+              <select id="pqGroupFilter" aria-label="按分组筛选"><option value="">全部分组</option></select>
+              <select id="pqSort" aria-label="排序方式">
+                <option value="default">默认顺序</option>
+                <option value="latency">延迟</option>
+                <option value="speed">下载</option>
+                <option value="success">成功数</option>
+                <option value="score">质量分</option>
+                <option value="name">名称</option>
+              </select>
+              <button class="xs" type="button" id="pqSortDir" title="切换排序方向" aria-label="切换排序方向">↑</button>
+              <span class="grow"></span>
+              <span class="vtabs pq-viewtabs" id="pqViewTabs" role="group" aria-label="视图切换">
+                <button type="button" id="pqViewTable">表格</button>
+                <button type="button" id="pqViewCard">卡片</button>
+              </span>
+            </div>
+            <div class="pq-batchbar" id="pqBatchBar">
+              <label class="pq-check"><input type="checkbox" id="pqSelectAll"> 本页全选</label>
+              <select id="pqPick" aria-label="选择范围"><option value="">选择范围</option><option value="page">本页</option><option value="all">全部启用</option><option value="untested">未测</option><option value="failed">本批失败</option></select>
+              <span class="hint" id="pqSelNote">未选择 · 将提交当前筛选的可测槽</span>
+              <button class="xs" type="button" id="pqSelClear">清除选择</button>
+              <button class="xs" type="button" id="pqCompareSlots" hidden>对比已选线路</button>
+              <span class="grow"></span>
+              <label class="pq-inline">模式 <select id="pqMode"><option value="standard">综合</option><option value="quick">快速</option><option value="deep">深度</option></select></label>
+              <span class="hint" id="pqBudgetNote"></span>
+              <button class="primary" type="button" id="pqRunBtn">一键综合检测</button>
+              <select id="pqBulkAction" aria-label="批量配置操作">
+                <option value="enable">批量启用</option>
+                <option value="disable">批量停用</option>
+                <option value="high">设为高速</option>
+                <option value="low">设为低速</option>
+                <option value="delete">批量删除</option>
+              </select>
+              <button class="xs" type="button" id="pqBulkPreviewBtn">批量预览</button>
+              <button class="xs primary" type="button" id="pqBulkConfirmBtn" disabled>确认批量</button>
+              <label class="pq-inline"><input type="checkbox" id="pqExportFullIp"> 导出含完整出口</label>
+              <button class="xs" type="button" id="pqExportBtn">导出 CSV</button>
+              <button class="xs" type="button" id="pqImportBtn">导入元数据</button>
+            </div>
+            <div class="hint pq-bulk-preview" id="pqBulkPreview" role="status"></div>
+            <div class="pq-jobbar" id="pqJobBar" hidden>
+              <div class="pq-jobtext" id="pqJobText"></div>
+              <button class="xs" type="button" id="pqJobRetry" hidden>只重测失败项</button>
+              <button class="xs" type="button" id="pqJobCancel">停止剩余任务</button>
+            </div>
           </div>
-          <div class="proxy-actions"><button id="btnProxyPreview">生成分配预览</button><button class="primary" id="btnProxyBatchConfirm" disabled>确认当前预览</button></div>
-          <div class="proxy-batch-preview hint" id="proxyBatchPreview" role="status">仅向启用槽分配；禁用或暂停账号会跳过。不自动轮换出口。</div>
+          <div id="proxySlots"></div>
+          <div class="pq-pager" id="pqPager" hidden>
+            <select id="pqPageSize" aria-label="每页条数"><option value="25">25 条</option><option value="50">50 条</option><option value="100">100 条</option></select>
+            <button class="xs" type="button" id="pqPrev">上一页</button><span id="pqPageLabel"></span><button class="xs" type="button" id="pqNext">下一页</button>
+          </div>
+        </div>
+        <div id="pqMobileRun"><span id="pqMobileText"></span><button type="button" class="primary" id="pqMobileBtn">一键综合检测</button></div>
+
+        <div class="box" id="pqAlertsBox" hidden>
+          <header><h3>质量提醒</h3><span class="hint">只在面板内提醒，不发送外部消息，不自动改绑或停用</span></header>
+          <div class="pad" id="pqAlerts"></div>
+        </div>
+      </div>
+
+      <div id="pqPaneBindings" hidden>
+        <div class="box">
+          <header><h3>账号固定绑定</h3><span class="grow"></span><button class="xs" id="btnProxyBindingReset">放弃绑定修改</button></header>
+          <div class="pad"><p class="hint" id="proxyBindingNote"></p><div id="proxyBindings"></div></div>
+        </div>
+        <div class="box">
+          <header><h3>批量分配未绑定账号</h3><span class="hint">先预览，再确认；已有绑定与显式直连保持原样</span></header>
+          <div class="pad">
+            <div class="grid2">
+              <label class="fld"><span class="lb">账号域</span><select id="proxyBatchRealm"><option value="">全部</option><option value="cn">国内版</option><option value="global">国际版</option></select></label>
+              <label class="fld"><span class="lb">限定 UID（可选）</span><input id="proxyBatchUIDs" placeholder="留空为全部；多个 UID 用逗号或空格分隔" autocomplete="off"></label>
+            </div>
+            <div class="proxy-actions"><button id="btnProxyPreview">生成分配预览</button><button class="primary" id="btnProxyBatchConfirm" disabled>确认当前预览</button></div>
+            <div class="proxy-batch-preview hint" id="proxyBatchPreview" role="status">仅向启用槽分配；禁用或暂停账号会跳过。不自动轮换出口。</div>
+          </div>
+        </div>
+      </div>
+
+      <div id="pqPaneMonitor" hidden>
+        <div class="box">
+          <header><h3>监控设置</h3><span class="hint">默认关闭；开启必须明确选择槽集合与频率</span><span class="grow"></span><span class="note" id="pqSetRevision"></span></header>
+          <div class="pad">
+            <p class="hint" id="pqNodeStatus"></p>
+            <p class="hint" id="pqSetNote">正在载入监控设置…</p>
+            <div class="grid2">
+              <div class="switch"><span class="lb">启用定时抽检</span><input type="checkbox" id="pqSetEnabled"></div>
+              <label class="fld"><span class="lb">快速抽检间隔（分钟）</span><input id="pqSetInterval" type="number" min="5" max="1440" step="1" value="30"></label>
+              <div class="switch"><span class="lb">每日一次综合检测</span><input type="checkbox" id="pqSetDailyStandard"></div>
+              <label class="fld"><span class="lb">每日综合时点（UTC 小时）</span><input id="pqSetDailyHour" type="number" min="0" max="23" step="1" value="0"></label>
+              <label class="fld"><span class="lb">每日下载上限（MiB）</span><input id="pqSetDailyMib" type="number" min="0" step="1" value="500"></label>
+              <label class="fld"><span class="lb">主检测节点</span><select id="pqSetPrimaryNode"></select></label>
+              <div class="switch"><span class="lb">允许测速下载</span><input type="checkbox" id="pqSetDownload"></div>
+            </div>
+            <label class="fld"><span class="lb">监控槽集合</span><div class="pq-targets" id="pqSetTargets"></div><span class="hint">只对所选槽定时抽检；不选不能开启。</span></label>
+            <p class="hint" id="pqSetEstimate"></p>
+            <div class="proxy-actions"><button type="button" id="pqSetReload">重新载入设置</button><button type="button" class="primary" id="pqSetSave">保存监控设置</button></div>
+            <div class="proxy-editor-error" id="pqSetError" role="alert"></div>
+          </div>
+        </div>
+        <div class="box">
+          <header><h3>检测节点与额度</h3><span class="hint">节点和凭据只由部署端维护；界面只读</span></header>
+          <div class="pad"><div id="pqNodes"></div><div class="hint" id="pqBudget"></div></div>
         </div>
       </div>
     </section>
-
     <!-- 配置 -->
     <section class="view" id="view-config" hidden>
       <form id="cfgForm">
@@ -1386,6 +1636,46 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       </div>
       <footer><button type="button" id="btnProxyEditorReload">载入最新版本</button><span class="grow"></span><button type="button" id="btnProxyClose">取消</button><button type="submit" class="primary" id="btnProxySave">保存代理槽</button></footer>
     </form>
+  </div>
+</div>
+
+<!-- 代理质量详情抽屉：桌面 640px，窄屏全屏；Esc 关闭并把焦点还给原按钮。 -->
+<div class="veil pq-drawer-veil" id="pqDrawerVeil">
+  <aside class="pq-drawer" id="pqDrawer" role="dialog" aria-modal="true" aria-labelledby="pqDrawerTitle">
+    <header class="pq-drawer-head">
+      <div><h3 id="pqDrawerTitle">代理详情</h3><div class="hint" id="pqDrawerSub"></div></div>
+      <span class="grow"></span>
+      <button class="xs" type="button" id="pqDrawerClose">关闭</button>
+    </header>
+    <div class="vtabs pq-drawer-tabs" id="pqDrawerTabs" role="tablist" aria-label="详情分区">
+      <button type="button" data-pqdt="overview" class="on">概览</button>
+      <button type="button" data-pqdt="samples">请求明细</button>
+      <button type="button" data-pqdt="history">历史与对比</button>
+      <button type="button" data-pqdt="accounts">关联账号</button>
+    </div>
+    <div class="pq-drawer-body" id="pqDrawerBody"></div>
+  </aside>
+</div>
+
+<!-- 代理元数据 CSV 导入：只接受已存在槽的 id/group/tags/expires_at/fixed_ips。 -->
+<div class="veil" id="pqMetaVeil" data-lock="1">
+  <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="pqMetaTitle" style="width:640px">
+    <header>
+      <h3 id="pqMetaTitle">导入代理元数据</h3>
+      <div class="hint">UTF-8 CSV · 列：id,group,tags,expires_at,fixed_ips · 不含连接信息与凭据；未知或重复 ID 整批拒绝</div>
+    </header>
+    <div class="body">
+      <label class="fld"><span class="lb">CSV 内容（仅更新分组、标签和有效期，保留固定出口）</span><textarea id="pqMetaCsv" rows="8" spellcheck="false" placeholder="id,group,tags,expires_at&#10;slot-1,Asia,办公|备用,2027-01-01T00:00:00Z"></textarea></label>
+      <label class="fld"><span class="lb">或选择 CSV 文件</span><input type="file" id="pqMetaFile" accept=".csv,text/csv"></label>
+      <div class="hint" id="pqMetaImportPreview" role="status"></div>
+      <div class="proxy-editor-error" id="pqMetaImportError" role="alert"></div>
+    </div>
+    <footer>
+      <button type="button" id="pqMetaImportClose">关闭</button>
+      <span class="grow"></span>
+      <button type="button" id="pqMetaImportPreviewBtn">生成预览</button>
+      <button class="primary" type="button" id="pqMetaImportConfirm" disabled>确认导入</button>
+    </footer>
   </div>
 </div>
 

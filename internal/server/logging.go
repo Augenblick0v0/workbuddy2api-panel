@@ -96,6 +96,7 @@ func (s *chatStat) done() {
 // 并记录首个 data 帧的 TTFB；原始字节原样返回给下游透传。
 // 注意：不做 rune 估算，token 数一律采信上游 usage。
 type chatStatsReader struct {
+	readFailed          bool // observation only; preserves original stream behavior
 	br                  *bufio.Reader
 	start               time.Time
 	ttfb                time.Duration
@@ -236,6 +237,9 @@ func (s *chatStatsReader) Read(p []byte) (int, error) {
 		return n, nil
 	}
 	line, err := s.br.ReadString('\n')
+	if err != nil && err != io.EOF {
+		s.readFailed = true
+	}
 	if line != "" {
 		s.parseSSELine(line)
 		s.pend = []byte(line)
