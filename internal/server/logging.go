@@ -3,6 +3,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,6 +26,9 @@ import (
 // 自由文本（浏览器动辄 150+ 字符，恶意客户端可以塞几 KB），落盘前必须截断，
 // 否则一条请求就能把归档行撑大。截断只影响展示，不影响请求处理。
 const maxUserAgentLen = 200
+
+// 仅用于记录未提交响应的中断，不能作为 HTTP 响应写给客户端。
+const statusClientClosedRequest = 499
 
 // chatSeq 进程级请求序号。
 var chatSeq atomic.Int64
@@ -53,6 +57,9 @@ type chatStat struct {
 	status           int
 	requestID        string
 	outcome          string
+	upstreamStatus   int
+	upstreamCode     string
+	gatewayReason    string
 	attempts         int
 	credit           float64
 	hasCredit        bool
@@ -80,6 +87,25 @@ func newChatStat(now time.Time, body []byte, stream bool) *chatStat {
 		mode = "stream"
 	}
 	return &chatStat{start: now, model: parseModelFromBody(body), mode: mode, toks: -1}
+}
+
+func (s *chatStat) interrupt(committed int) {
+	s.status = committed
+	if s.status == 0 {
+		s.status = statusClientClosedRequest
+	}
+	s.outcome = reqlog.OutcomeInterrupted
+}
+
+func (s *chatStat) upstreamError(kind upstream.ErrKind, body string) {
+	switch kind {
+	case upstream.ErrModelBusy:
+		s.upstreamCode = upstream.ModelBusyCode(body)
+	case upstream.ErrNone:
+		s.upstreamCode = reqlog.OutcomeStreamError
+	default:
+		s.upstreamCode = kind.String()
+	}
 }
 
 // done 幂等落一行表格日志。
@@ -417,6 +443,9 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		e.Account = logfmt.Label(s.uid, s.nick)
 		e.Model = s.model
 		e.Outcome = s.outcome
+		e.UpstreamStatus = s.upstreamStatus
+		e.UpstreamCode = s.upstreamCode
+		e.GatewayReason = s.gatewayReason
 		e.TTFBMs = s.ttfb.Milliseconds()
 		e.Attempts = s.attempts
 		e.PromptTokens = s.promptTokens
@@ -429,6 +458,11 @@ func (t *requestTrace) event(status int) reqlog.Event {
 	}
 	e.ClientIP = t.clientIP
 	e.UserAgent = t.userAgent
+	if status == 0 {
+		e.Status = statusClientClosedRequest
+		e.Outcome = reqlog.OutcomeInterrupted
+		return e
+	}
 	if e.Outcome == "" {
 		if status >= 200 && status < 300 {
 			e.Outcome = reqlog.OutcomeSuccess
@@ -444,10 +478,16 @@ func (t *requestTrace) event(status int) reqlog.Event {
 // 避免破坏 SSE 逐帧刷新。
 type responseObserver struct {
 	http.ResponseWriter
-	status int
+	ctx         context.Context
+	status      int
+	writeFailed bool
 }
 
 func (o *responseObserver) WriteHeader(code int) {
+	if o.ctx != nil && o.ctx.Err() != nil {
+		o.writeFailed = true
+		return
+	}
 	if o.status == 0 {
 		o.status = code
 	}
@@ -455,14 +495,28 @@ func (o *responseObserver) WriteHeader(code int) {
 }
 
 func (o *responseObserver) Write(p []byte) (int, error) {
+	if o.ctx != nil && o.ctx.Err() != nil {
+		o.writeFailed = true
+		return 0, o.ctx.Err()
+	}
 	if o.status == 0 {
 		o.status = http.StatusOK
 	}
-	return o.ResponseWriter.Write(p)
+	n, err := o.ResponseWriter.Write(p)
+	if err != nil || n != len(p) {
+		o.writeFailed = true
+	}
+	return n, err
 }
 
 func (o *responseObserver) Flush() {
+	if o.ctx != nil && o.ctx.Err() != nil {
+		return
+	}
 	if f, ok := o.ResponseWriter.(http.Flusher); ok {
+		if o.status == 0 {
+			o.status = http.StatusOK
+		}
 		f.Flush()
 	}
 }

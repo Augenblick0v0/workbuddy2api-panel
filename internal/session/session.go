@@ -201,6 +201,12 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 	return uid, true
 }
 
+// SelectForModel 使用与 ResolveForModel 相同的模型候选和优先级，但不续期、
+// 替换或写入绑定。需要在请求成功后再 Bind 的调用方使用此方法。
+func (r *Router) SelectForModel(key, model string) (string, bool) {
+	return r.SelectEligible(key, r.availableSlice(model))
+}
+
 // SelectEligible only considers request-qualified accounts. Do not evict a
 // valid text binding on a failed image request: Bind commits after success.
 func (r *Router) SelectEligible(key string, uids []string) (string, bool) {
@@ -262,6 +268,20 @@ func (r *Router) Bind(key, uid string) {
 	r.entries[key] = entry{uid: uid, lastActive: now}
 	r.mu.Unlock()
 	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
+}
+
+// UnbindIfUID 仅在绑定仍指向已检查的账号时解除，避免误删并发请求的新绑定。
+func (r *Router) UnbindIfUID(key, uid string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.entries[key]
+	if !ok || e.uid != uid {
+		return false
+	}
+	delete(r.entries, key)
+	// 在放行下一个 Bind 前提交异步镜像删除，避免删除排到新绑定之后。
+	r.cfg.Store.DelBind(key)
+	return true
 }
 
 // Unbind 解除会话绑定（请求失败时调用，让该会话下次重新分配）。返回是否存在。
