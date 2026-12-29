@@ -27,6 +27,21 @@ var errEmptyStream = errors.New("upstream stream contained no valid data events"
 // 处理让调用方换号重开，不合成空 content 的假成功。
 var errReasoningOnly = errors.New("upstream stream carried only reasoning and no content or tool calls")
 
+// 观察者的参数会进入日志。结束帧可能同时带正文、推理或工具参数，只上报固定标记。
+const finishErrorMessage = "upstream returned finish_reason=error"
+const finishErrorFrame = `{"error":{"message":"` + finishErrorMessage + `","type":"upstream_error","code":"finish_reason_error"}}`
+
+func hasFinishError(chunk map[string]any) bool {
+	choices, _ := chunk["choices"].([]any)
+	for _, item := range choices {
+		choice, _ := item.(map[string]any)
+		if reason, _ := choice["finish_reason"].(string); reason == "error" {
+			return true
+		}
+	}
+	return false
+}
+
 // IsEmptyStreamError 报告错误是否为「上游空流」（无有效 SSE 帧）——供 handler
 // 在流式路径把空流记为失败观测（HTTP 头已发出只能 200，但日志/状态应收敛到
 // upstream_parse 同语义），与客户端断连类错误区分。
@@ -50,6 +65,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		usage         map[string]any
 		gotAnyContent bool
 		validEvents   int
+		frameErr      error
 		sawDone       bool // 上游显式发过 data: [DONE]（正常收尾）
 		toolCalls     = map[int]map[string]any{}
 		toolOrder     []int
@@ -153,6 +169,9 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 	for {
 		line, err := br.ReadString('\n')
 		if err != nil && err != io.EOF {
+			if frameErr != nil {
+				return nil, frameErr
+			}
 			return nil, err
 		}
 		line = strings.TrimRight(line, "\r\n")
@@ -173,6 +192,12 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 					if IsModelRateLimit(payload) {
 						return map[string]any{"usage": usage}, &Error{Kind: FrameKind(payload), Status: http.StatusTooManyRequests, Msg: payload}
 					}
+					// 继续读取尾帧，保留 usage 和后续繁忙/限流分类。普通结束原因不能覆盖失败。
+					if chunk["error"] != nil {
+						frameErr = errors.New("upstream returned an error frame")
+					} else if frameErr == nil && hasFinishError(chunk) {
+						frameErr = errors.New(finishErrorMessage)
+					}
 					if v, ok := chunk["id"].(string); ok && id == "" {
 						id = v
 					}
@@ -185,7 +210,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 					if u, ok := chunk["usage"].(map[string]any); ok {
 						usage = u
 					}
-					if ch, ok := chunk["choices"].([]any); ok {
+					if ch, ok := chunk["choices"].([]any); ok && frameErr == nil {
 						for _, ci := range ch {
 							c, _ := ci.(map[string]any)
 							if c == nil {
@@ -223,6 +248,10 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		if err == io.EOF {
 			break
 		}
+	}
+	// 明确失败不能进入空流或 reasoning-only 的换号重试路径。
+	if frameErr != nil {
+		return nil, frameErr
 	}
 	if validEvents == 0 {
 		// 上游返回 200 但没有任何有效数据事件（空流/只有 [DONE]/只有注释行）：
@@ -519,8 +548,8 @@ type streamOptions struct {
 	onErrorFrame func(payload string)
 }
 
-// WithErrorFrameObserver 注册"上游以 error 帧报错"的观察者：透传该帧之前先用
-// payload（原始 data 内容）回调一次。给调用方一个**账号处置**的挂载点——
+// WithErrorFrameObserver 注册上游错误观察者，写出对应帧前回调。显式错误沿用原始
+// data 内容，仅由 finish_reason 判定的失败使用固定标记。给调用方一个**账号处置**的挂载点——
 // 上游「200 + error 帧」是真实形态（6004 限流、内容拦截、审核），此前网关在读
 // 第一帧之前就把账号记成功，限流号被当成健康号；有观察者后可在流尾按帧分类处置。
 func WithErrorFrameObserver(fn func(payload string)) StreamOption {
@@ -549,6 +578,9 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// toolCallSeen 跨帧记录 delta.tool_calls 里已发过首片的 index，
 	// 供逐 chunk 透传时收敛 name 为「每 index 一次」（对齐 OpenAI 官方流）。
 	toolCallSeen := map[int]bool{}
+
+	// handler 按最后一次回调分类。显式上游错误始终优先，合成标记每流至多一次。
+	var sawExplicitError, sawFinishError bool
 
 	// firstID 透传流的消息级 id 基准：缓存首个非空上游 id，后续帧缺失/空串时复用
 	// （issue #35：同一条 SSE 消息所有帧共用一个真实 id，后台按 id 归并；此前中间帧
@@ -590,6 +622,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			_, hasErr := obj["error"]
 			rootBusy := !hasErr && Classify(http.StatusOK, payload) == ErrModelBusy
 			if hasErr || rootBusy || IsModelRateLimit(payload) {
+				sawExplicitError = true
 				// 旁路通知（账号处置用）：原始 payload 交给观察者，透传字节不变。
 				if o.onErrorFrame != nil {
 					o.onErrorFrame(payload)
@@ -604,6 +637,12 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 					return 0, werr
 				}
 				return 1, nil
+			}
+			if !sawExplicitError && !sawFinishError && hasFinishError(obj) {
+				sawFinishError = true
+				if o.onErrorFrame != nil {
+					o.onErrorFrame(finishErrorFrame)
+				}
 			}
 			// 先按 index 收敛 tool_calls name（每 index 仅首片保留，后续分片删 name 键），再规范化透传。
 			stripToolCallNames(obj, toolCallSeen)
@@ -672,6 +711,13 @@ readLoop:
 	// 且 writeRaw 的 hintFn 闭包在空流路径下可能携带上一帧的上下文造成误配。
 	if validFrames == 0 {
 		_ = writeRaw(`{"error":{"message":"empty upstream stream","type":"upstream_error","code":"upstream_parse"}}`)
+	}
+	// 单独补一帧供只识别顶层 error 的客户端使用。原帧照常规范化并仅发送一次，
+	// 避免客户端先处理 error 而丢弃同帧的正文或工具增量。
+	if sawFinishError && !sawExplicitError {
+		if err := writeRaw(finishErrorFrame); err != nil {
+			return err
+		}
 	}
 	// 保证恰好写一个 [DONE]（上游漏发时兜底补上）。
 	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
