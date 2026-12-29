@@ -28,6 +28,13 @@ func defaultBusyPolicy(retries, rotations int) BusyRetryPolicy {
 
 var errBusyCapacity = errors.New("model busy retry queue is full")
 
+// 固定的网关停止原因，与上游业务码、下游 HTTP 状态分别记录。
+const (
+	busyUpstream        = "model_busy"
+	busyBudgetExhausted = "busy_budget_exhausted"
+	busyQueueFull       = "busy_queue_full"
+)
+
 type busyKey struct {
 	notBefore  time.Time
 	generation uint64
@@ -132,7 +139,10 @@ func (g *busyCoordinator) acquire(ctx context.Context, key string, p BusyRetryPo
 			g.mu.Unlock()
 			return nil, err
 		}
-		if !k.running && k.queue[0] == w && !g.now().Before(k.notBefore) {
+		// Use the same instant for readiness and delay. A nonpositive wait
+		// disables the timer and would otherwise strand the head until timeout.
+		now := g.now()
+		if !k.running && k.queue[0] == w && !now.Before(k.notBefore) {
 			remove()
 			k.running = true
 			permit := &busyPermit{g: g, key: key, k: k, generation: k.generation}
@@ -142,7 +152,7 @@ func (g *busyCoordinator) acquire(ctx context.Context, key string, p BusyRetryPo
 		changed := k.changed
 		delay := time.Duration(0)
 		if !k.running && k.queue[0] == w {
-			delay = k.notBefore.Sub(g.now())
+			delay = k.notBefore.Sub(now)
 		}
 		g.mu.Unlock()
 		err := g.wait(ctx, delay, changed)
@@ -253,7 +263,7 @@ func (h *Handler) busyPolicy() BusyRetryPolicy {
 	}
 	return p
 }
-func writeModelBusy(w http.ResponseWriter, msg, reason string, d time.Duration) {
+func writeModelBusy(w http.ResponseWriter, reason string, d time.Duration) {
 	if d < time.Second {
 		d = time.Second
 	}
@@ -262,10 +272,17 @@ func writeModelBusy(w http.ResponseWriter, msg, reason string, d time.Duration) 
 		seconds++
 	}
 	w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
-	if msg == "" {
-		msg = "model is temporarily busy"
+	hint := "upstream model busy; no further automatic retry"
+	switch reason {
+	case busyBudgetExhausted:
+		hint = "gateway busy retry budget exhausted"
+	case busyQueueFull:
+		hint = errBusyCapacity.Error()
 	}
-	writeJSON(w, 429, map[string]any{"error": map[string]any{"type": "server_error", "code": "model_busy", "message": msg, "retry_after": seconds, "gateway_hint": reason + "; model congestion does not cool down accounts"}})
+	writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{
+		"type": "server_error", "code": "model_busy", "message": "model is temporarily busy",
+		"retry_after": seconds, "gateway_hint": hint + "; model congestion does not cool down accounts",
+	}})
 }
 
 func (g *busyCoordinator) depth(key string) int {

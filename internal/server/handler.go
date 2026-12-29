@@ -177,11 +177,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Request-Id", trace.id)
 		h.cfg.RequestLog.Begin()
 		defer func() {
-			status := obs.status
-			if status == 0 {
-				status = http.StatusOK
-			}
-			h.cfg.RequestLog.Record(trace.event(status))
+			h.cfg.RequestLog.Record(trace.event(obs.status))
 		}()
 		h.mux.ServeHTTP(obs, r)
 		return
@@ -552,6 +548,9 @@ func cachedModelsSnapshot() []upstream.ModelInfo {
 }
 
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+	if r.Context().Err() != nil {
+		return
+	}
 	// 客户端 IP 提取（按请求传递到 ChatStream，不透传时 upstream 侧忽略）；
 	// 消除早年共享字段方案的并发交叉污染（issue：ClientIP 竞态）。
 	clientIP := upstream.ExtractClientIP(r)
@@ -560,6 +559,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 防御语义保留在读错误路径——移除预拦截后，截断只可能来自客户端自己断流，
 	// 读 body 出错就地 400，不把半截 JSON 喂上游 unmarshal 报 unexpected EOF 冤枉罚号。
 	body, err := io.ReadAll(r.Body)
+	if r.Context().Err() != nil {
+		return
+	}
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
 		return
@@ -599,11 +601,26 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	st := newChatStat(time.Now(), body, peek.Stream)
 	if tr := requestTraceFrom(r); tr != nil {
 		tr.stat = st
+		st.requestID = tr.id
 		// 来源在 ServeHTTP 入口采集（此时才知道开关与请求头），此处转交给统计对象，
 		// 让 stdout 流水行与归档事件共用同一份来源值，两处不会漂移。
 		st.clientIP, st.userAgent = tr.clientIP, tr.userAgent
 	}
 	defer st.done()
+	// 未启用归档时也要区分未响应、已开流和写失败。
+	obs, ok := w.(*responseObserver)
+	if !ok {
+		obs = &responseObserver{ResponseWriter: w}
+		w = obs
+	}
+	obs.ctx = r.Context()
+	stopParent := func() bool {
+		if r.Context().Err() == nil {
+			return false
+		}
+		st.interrupt(obs.status)
+		return true
+	}
 	var trace *egress.DispatchTrace
 	var readFailed bool
 	if h.cfg.Quality != nil {
@@ -646,12 +663,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 会话级（RequestIDForKey(sessKey)），不悄悄退化成轮级——提取本身与粘性无关。
 	sessKey := session.ExtractKey(body)
 	stickyUID := ""
-	if h.cfg.Session != nil && sessKey != "" && (allow == nil || pinnedUID == "") {
+	useSticky := h.cfg.Session != nil && sessKey != "" && pinnedUID == ""
+	if useSticky {
 		if m := h.cfg.Upstream.Egress; m != nil {
 			if uid, ok := h.cfg.Session.Peek(sessKey); ok {
 				route := m.Status(uid)
 				if route.State != "direct" && route.State != "ready" {
-					h.cfg.Session.Unbind(sessKey)
+					// 仅解除刚检查的失效绑定。即使并发请求已换绑，本次也不改派。
+					h.cfg.Session.UnbindIfUID(sessKey, uid)
 					code := "proxy_unavailable"
 					if route.State == "waf_blocked" {
 						code = "proxy_waf_blocked"
@@ -670,8 +689,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if allow != nil {
 			candidates := h.cfg.Pool.WeightedEligibleUIDs(bareModel, realm, allow)
 			stickyUID, _ = h.cfg.Session.SelectEligible(sessKey, candidates)
-		} else if uid, ok := h.cfg.Session.ResolveForModel(sessKey, peek.Model); ok {
-			stickyUID = uid
+		} else {
+			stickyUID, _ = h.cfg.Session.SelectForModel(sessKey, peek.Model)
 		}
 	}
 
@@ -696,22 +715,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			heldUID = ""
 		}
 	}
-	// unbindSticky 解绑当前会话粘性号（stickyUID 非空时）。供「粘性号不可用/被抢」与 fail 共用。
-	// 幂等：stickyUID 已空则空操作；不会误解绑其他轮的绑定。仅当 Session != nil 时 stickyUID 才会非空。
-	unbindSticky := func() {
-		if stickyUID != "" {
-			// Constrained selection is tentative until the success Bind below.
-			if allow == nil {
-				h.cfg.Session.Unbind(sessKey)
-			}
+	// 候选仅对本请求有效。失败时不删除旧绑定，也不能误删并发请求刚提交的绑定。
+	fail := func(uid string) {
+		releaseHeld()
+		if uid == stickyUID {
 			stickyUID = ""
 		}
 	}
-	// fail 在轮转失败分支统一：释放租约 + 若失败号正是粘性号则解绑（下次请求重新分配）。
-	fail := func(uid string) {
-		releaseHeld()
-		if stickyUID != "" && uid == stickyUID {
-			unbindSticky()
+	// 流式和聚合都在下游写成功后提交，定址请求不参与粘性路由。
+	commitSuccess := func(uid string) {
+		st.status = obs.status
+		st.outcome = reqlog.OutcomeSuccess
+		h.cfg.Pool.NoteSuccess(uid)
+		h.cfg.Pool.BlockModelClear(uid, bareModel)
+		if useSticky {
+			h.cfg.Session.Bind(sessKey, uid)
 		}
 	}
 	// ttfb 首 token 等待（仅流式有观测；非流式传 0 = 无观测，速率不扣减）。
@@ -841,7 +859,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	var permit *busyPermit
 	busyUID := ""
 	busyRetries, chatAttempts := 0, 0
-	var busyErr *upstream.Error
 	var busyHintUntil time.Time
 	defer func() { permit.release(false); budget.close() }()
 	attemptContext := func() context.Context {
@@ -851,41 +868,47 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return r.Context()
 	}
 	finishBusy := func(reason string) {
+		// 父请求先于预算判断。父取消也会取消 budget.ctx，不能据此伪造 429。
+		if stopParent() {
+			return
+		}
+		st.gatewayReason = reason
+		if obs.status != 0 {
+			st.status = obs.status
+			st.outcome = reqlog.OutcomeStreamError
+			return
+		}
 		d := h.busy.remaining(busyKey)
-		msg := ""
-		if busyErr != nil {
-			msg = busyErr.Msg
-			if remaining := time.Until(busyHintUntil); remaining > d {
-				d = remaining
-			}
+		if remaining := time.Until(busyHintUntil); remaining > d {
+			d = remaining
 		}
 		if d <= 0 {
 			d = policy.BaseDelay
 		}
-		writeModelBusy(w, msg, reason, d)
+		writeModelBusy(w, reason, d)
+		if obs.writeFailed {
+			st.interrupt(obs.status)
+			return
+		}
 		st.status = http.StatusTooManyRequests
 		st.outcome = reqlog.OutcomeHTTPError
-		log.Printf("INFO: [server] model_busy request=%s model=%s realm=%s outcome=stopped attempts=%d busy_retries=%d queue_depth=%d retry_after=%s", chatMeta.ConversationRequestID, bareModel, realm, chatAttempts, busyRetries, h.busy.depth(busyKey), d)
+		log.Printf("INFO: [server] model_busy request=%s model=%s realm=%s outcome=%s attempts=%d busy_retries=%d queue_depth=%d retry_after=%s", st.requestID, bareModel, realm, reason, chatAttempts, busyRetries, h.busy.depth(busyKey), d)
 	}
-	stopCancelledRefresh := func() bool {
-		if attemptContext().Err() == nil {
-			return false
+	stopAttempt := func() bool {
+		if stopParent() {
+			return true
 		}
-		releaseHeld()
-		if budget != nil {
-			finishBusy("busy retry budget expired or request cancelled during token refresh")
-		} else {
-			st.status = 499
-			st.outcome = reqlog.OutcomeInterrupted
+		if budget != nil && budget.ctx.Err() != nil {
+			finishBusy(busyBudgetExhausted)
+			return true
 		}
-		return true
+		return false
 	}
 	for i := 0; i < h.cfg.MaxRotate && chatAttempts < policy.MaxChatAttempts; i++ {
 		permit.release(false)
 		permit = nil
 		budget.resume()
-		if budget != nil && budget.ctx.Err() != nil {
-			finishBusy("busy retry budget expired or request cancelled")
+		if stopAttempt() {
 			return
 		}
 		busyActive := h.busy.active(busyKey)
@@ -893,31 +916,33 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if budget == nil {
 				budget = newBusyBudget(r.Context(), policy.Budget)
 			}
-			if budget.ctx.Err() != nil {
-				finishBusy("busy retry budget expired or request cancelled")
+			if stopAttempt() {
 				return
 			}
-			if d := h.busy.remaining(busyKey); d > time.Until(budget.deadline) {
-				finishBusy("upstream wait exceeds the remaining busy retry budget")
+			if d := h.busy.remaining(busyKey); d >= time.Until(budget.deadline) {
+				finishBusy(busyBudgetExhausted)
 				return
 			}
 			var err error
 			waitStarted := time.Now()
 			permit, err = h.busy.acquire(budget.ctx, busyKey, policy)
-			log.Printf("INFO: [server] model_busy request=%s model=%s realm=%s wait_ms=%d queue_depth=%d outcome=queue_exit", chatMeta.ConversationRequestID, bareModel, realm, time.Since(waitStarted).Milliseconds(), h.busy.depth(busyKey))
-			if err != nil {
-				finishBusy(err.Error())
+			log.Printf("INFO: [server] model_busy request=%s model=%s realm=%s wait_ms=%d queue_depth=%d outcome=queue_exit", st.requestID, bareModel, realm, time.Since(waitStarted).Milliseconds(), h.busy.depth(busyKey))
+			if stopAttempt() {
 				return
 			}
-		}
-		if r.Context().Err() != nil {
-			return
+			if err != nil {
+				finishBusy(busyQueueFull)
+				return
+			}
 		}
 
 		// 选号：/u/{ref} 定址 > 粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满）> 普通轮换。
 		var acct *auth.Auth
 		if busyUID != "" {
 			acct = h.cfg.Pool.PickEligibleUID(busyUID, bareModel, allow)
+			if stopAttempt() {
+				return
+			}
 			if acct == nil || (realm != "" && acct.Realm() != realm) {
 				writeOpenAIError(w, 503, "account_unavailable", "busy retry account is no longer available")
 				st.status = 503
@@ -942,9 +967,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		} else if stickyUID != "" {
 			acct = h.cfg.Pool.PickEligibleUID(stickyUID, bareModel, allow)
 			if acct == nil || (realm != "" && acct.Realm() != realm) {
-				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑，
-				// 本次回落普通轮换。
-				unbindSticky()
+				// 粘性候选不可用或 realm 不符，本次回落普通轮换。
+				stickyUID = ""
 				acct = nil
 			}
 		}
@@ -1000,16 +1024,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
 		if !h.cfg.Pool.AcquireEligible(acct.UID, bareModel, allow) {
+			if stopAttempt() {
+				return
+			}
 			if busyUID != "" {
 				writeOpenAIError(w, 503, "account_unavailable", "busy retry account concurrency limit reached")
 				st.status = 503
 				st.outcome = reqlog.OutcomeHTTPError
 				return
 			}
-			// 若被抢的正是粘性号，立即解绑并回落普通轮换，避免下一轮仍撞同一个
-			// 满载粘性号再浪费一次 PickByUID 往返（语义与 fail()/PickByUID-nil 的解绑一致）。
-			if stickyUID != "" && acct.UID == stickyUID {
-				unbindSticky()
+			if acct.UID == stickyUID {
+				stickyUID = ""
 			}
 			if !rotateBackoff(i, attemptContext()) {
 				// 客户端已断连：换号重试无意义，终止轮转走末端错误透传。
@@ -1018,12 +1043,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			continue // 最后一个名额被并发抢走 → 换号
 		}
 		heldUID = acct.UID
+		if stopAttempt() {
+			return
+		}
 
 		// token 临近过期 → 先 refresh（失败冷却换号）
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
 			if err := h.cfg.Upstream.RefreshTokenContext(attemptContext(), acct); err != nil {
 				lastErr = err
-				if stopCancelledRefresh() {
+				if stopAttempt() {
 					return
 				}
 				if stopEgress(w, err) {
@@ -1050,11 +1078,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// 客户端 IP 按请求传递（PassthroughIP 开启时注入；消除共享字段竞态）。
-		attemptStarted := time.Now()
-		sendCtx := r.Context()
-		if budget != nil {
-			sendCtx = budget.ctx
+		if stopAttempt() {
+			return
 		}
+		attemptStarted := time.Now()
+		sendCtx := attemptContext()
 		if allow != nil {
 			sendCtx = egress.RequireHighSpeed(sendCtx)
 		}
@@ -1063,19 +1091,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		chatAttempts++
 		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(trace.Context(sendCtx), acct, body, clientIP, chatMeta)
+		// 只在收到新响应时更新；无响应的重试保留上次真实状态和安全码。
+		if status != 0 {
+			st.upstreamStatus, st.upstreamCode = status, ""
+		}
 		responseHeaders := upstream.BusyRetryHeaders(rc)
 		// Common stream/non-stream preflight, before any downstream output. Prefix is
 		// replayed byte-for-byte; a generated frame disables automatic busy replay.
 		var prefix []byte
 		frames := 0
 		var perr error
-		if terr == nil && status < 400 && rc != nil {
+		if terr == nil && status < 400 && rc != nil && sendCtx.Err() == nil {
 			prefix, frames, perr = upstream.PeekFirstFrame(rc)
-			if ue := upstream.BusyFirstEvent(prefix, upstream.BusyRetryHeaders(rc)); ue != nil {
+			if ue := upstream.BusyFirstEvent(prefix, responseHeaders); ue != nil {
 				rc.Close()
 				rc = nil
-				status = 429
-				respBody = []byte(ue.Msg)
 				terr = ue
 			} else {
 				if upstream.AcceptedChatEvent(prefix) {
@@ -1090,7 +1120,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		var busyResponse *upstream.Error
 		if errors.As(terr, &busyResponse) && busyResponse.Kind == upstream.ErrModelBusy {
-			busyErr = busyResponse
+			st.upstreamError(busyResponse.Kind, busyResponse.Msg)
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			releaseHeld() // deliberately preserve sticky binding and account state
 			if budget == nil {
@@ -1110,17 +1140,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			noteErr := h.busy.note(busyKey, delay, policy)
 			permit.release(false)
 			permit = nil
-			log.Printf("INFO: [server] model_busy request=%s attempt=%d busy_retry=%d realm=%s model=%s acct=%s delay=%s source=%s code=%s queue_depth=%d outcome=busy", chatMeta.ConversationRequestID, chatAttempts, busyRetries, acct.Realm(), bareModel, acct.UID, delay, busyResponse.RetryAfterSource, upstream.ModelBusyCode(busyResponse.Msg), h.busy.depth(busyKey))
+			log.Printf("INFO: [server] model_busy request=%s attempt=%d busy_retry=%d realm=%s model=%s acct=%s delay=%s source=%s code=%s queue_depth=%d outcome=busy", st.requestID, chatAttempts, busyRetries, acct.Realm(), bareModel, uidPrefix(acct.UID), delay, busyResponse.RetryAfterSource, st.upstreamCode, h.busy.depth(busyKey))
+			if stopAttempt() {
+				return
+			}
 			if noteErr != nil {
-				finishBusy(noteErr.Error())
+				finishBusy(busyQueueFull)
 				return
 			}
 			if (busyResponse.BusyRetryAllowed != nil && !*busyResponse.BusyRetryAllowed) || busyRetries >= policy.MaxRetries || chatAttempts >= policy.MaxChatAttempts {
-				finishBusy("busy retry limit reached or upstream disallowed retry")
+				finishBusy(busyUpstream)
 				return
 			}
-			if delay > time.Until(budget.deadline) {
-				finishBusy("upstream wait exceeds the remaining busy retry budget")
+			if delay >= time.Until(budget.deadline) {
+				finishBusy(busyBudgetExhausted)
 				return
 			}
 			busyRetries++
@@ -1133,12 +1166,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			permit = nil
 		}
 		busyUID = "" // non-busy errors use the existing policy and rotation limits
-		if budget != nil && budget.ctx.Err() != nil {
+		if stopAttempt() {
 			if rc != nil {
 				rc.Close()
 			}
-			releaseHeld()
-			finishBusy("busy retry budget expired or request cancelled")
+			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			return
 		}
 		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
@@ -1164,7 +1196,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 判定三态：net.Error.Timeout()（ResponseHeaderTimeout / Client.Timeout）、
 			// 显式 deadline（DeadlineExceeded / os.ErrDeadlineExceeded）、以及
 			// **客户端仍在但 ctx 被取消**——那只能是我们自己的空闲看门狗掐的流，
-			// 也就是上游停滞。客户端主动断连时 r.Context() 已取消，走下面的抖动分支。
+			// 也就是上游停滞。客户端主动断连已由 stopAttempt 处理。
 			if isUpstreamTimeout(terr, r.Context().Err() != nil) {
 				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 				st.status = http.StatusServiceUnavailable
@@ -1208,6 +1240,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				kind = upstream.Classify(status, string(respBody))
 				uerr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
 			}
+			st.upstreamError(kind, string(respBody))
 			// 内容拦截误报（passthrough/append 模式首遇）：判定为 system 指纹误报，
 			// 触发降级到次日 00:00 CST，换 Degraded 中性提示词同请求内重试（append
 			// 降级重试同样退化为 replace——原文在场只会确定性再撞 400）。
@@ -1295,7 +1328,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if status == http.StatusUnauthorized && kind == upstream.ErrClient && !refreshed401[acct.UID] {
 				refreshed401[acct.UID] = true
 				if rerr := h.cfg.Upstream.RefreshTokenContext(attemptContext(), acct); rerr == nil {
-					if stopCancelledRefresh() {
+					if stopAttempt() {
 						return
 					}
 					log.Printf("INFO: [server] 401 -> token refreshed, retrying acct=%s",
@@ -1308,7 +1341,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 			}
-			if stopCancelledRefresh() {
+			if stopAttempt() {
 				return
 			}
 			// 风控 11140（unusual activity 形态）止损（Hub #422 复盘红线）：**立即终止
@@ -1331,7 +1364,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			// lastErr 携带完整 body（uerr.Msg 在 upstream 侧截断 200 字符，透传语义
 			// 要求原文全量）+ Kind/RetryAfter（末端映射与冷却时长共用）。
-			if stopCancelledRefresh() {
+			if stopAttempt() {
 				return
 			}
 			lastCopy := *uerr
@@ -1388,29 +1421,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。
-			st.status = http.StatusOK
 			stats := newChatStatsReaderSince(rc, st.start)
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
 			// 组装请求上下文做判定）。
-			// errFrame：上游 error 帧原文（观察者旁路采集），用于流尾的账号处置。
+			// 观察者可能给出错误帧或固定标记，仅在内存中用于分类和账号处置。
 			var errFrame string
 			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
 			}), upstream.WithErrorFrameObserver(func(payload string) { errFrame = payload }))
 			readFailed = stats.readFailed
+			st.status = obs.status
 			switch {
-			case budget != nil && budget.ctx.Err() != nil:
-				st.status = 429
-				st.outcome = reqlog.OutcomeStreamError
+			case stopAttempt():
+				// 中断或预算耗尽。保留已提交的 HTTP 状态，仍记录实际收到的 usage。
 			case upstream.IsEmptyStreamError(sErr):
-				// 上游 200 但空流（0 有效帧）：StreamHint 已写 error 帧 + [DONE]
-				// 兜底（HTTP 头已发出只能 200），但这是上游缺陷不是成功——日志/
-				// 状态收敛到 502 观测，与非流式 Aggregate 空流→502 upstream_parse
-				// 同语义（此前 `_ =` 吞错把失败流记成 200，运维看到假成功）。
-				// 只认 IsEmptyStreamError：客户端断连的写失败不误标（人已走，
-				// 502 观测没有意义）。
-				st.status = http.StatusBadGateway
+				// StreamHint 已写 error 帧，HTTP 200 不能代表业务成功。
 				st.outcome = reqlog.OutcomeStreamError
 				log.Printf("WARN: [server] stream acct=%s model=%s: empty upstream stream (200+0 frames)", logfmt.Label(acct.UID, acct.Nickname), bareModel)
 			case errFrame != "":
@@ -1419,36 +1445,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 在流开始前就做了，于是一个正在限流的号被当成健康号，粘性还会把
 				// 整个会话钉在它身上，后续每轮都失败。
 				kind := upstream.FrameKind(errFrame)
+				st.upstreamError(kind, errFrame)
 				frameErr := &upstream.Error{Kind: kind, Msg: errFrame}
 				if delay, ok := upstream.ParseRetryAfter(responseHeaders); ok {
 					frameErr.RetryAfter = delay
 				}
 				h.applyErrorPolicy(acct.UID, kind, errFrame, bareModel, frameErr)
-				st.status = http.StatusServiceUnavailable
 				st.outcome = reqlog.OutcomeStreamError
-				log.Printf("WARN: [server] stream acct=%s model=%s: upstream error frame kind=%s payload=%s",
-					logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(errFrame, 200))
-			case sErr != nil:
-				// 客户端写失败（断连）：上游帧无恙，账号健康——账号侧照常记成功
-				// （与 default 同语义），请求日志归为 Interrupted（人已走，未完成）。
-				st.outcome = reqlog.OutcomeInterrupted
-				h.cfg.Pool.NoteSuccess(acct.UID)
-				h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
-				if sessKey != "" && h.cfg.Session != nil {
-					h.cfg.Session.Bind(sessKey, acct.UID)
-				}
+				log.Printf("WARN: [server] stream acct=%s model=%s: upstream error frame kind=%s code=%s",
+					logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, st.upstreamCode)
+			case readFailed:
+				st.outcome = reqlog.OutcomeStreamError
+			case sErr != nil || obs.writeFailed:
+				st.interrupt(obs.status)
 			default:
-				// 真成功：这一跳读完且上游没有报错，才记成功并让粘性跟上。
-				st.outcome = reqlog.OutcomeSuccess
-				h.cfg.Pool.NoteSuccess(acct.UID)
-				// 11102 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
-				// BlockModelClear 按 "11102" reason 前缀识别，只清 11102 条目、不碰 6004 独立冷却。
-				h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
-				// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
-				// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
-				if sessKey != "" && h.cfg.Session != nil {
-					h.cfg.Session.Bind(sessKey, acct.UID)
-				}
+				commitSuccess(acct.UID)
 			}
 			credit, hasCredit := stats.Credit()
 			if hit, miss, ok := stats.CacheTokens(); ok {
@@ -1480,29 +1491,26 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		resp, err := upstream.Aggregate(rc)
 		rc.Close()
+		if stopAttempt() {
+			credit, _, hasCredit := usageCreditTotal(resp)
+			recordAttempt(acct.UID, usageDeltaFromResponse(resp), credit, hasCredit, attemptStarted, 0)
+			return
+		}
 		if err != nil {
 			var lateBusy *upstream.Error
 			if errors.As(err, &lateBusy) && lateBusy.Kind == upstream.ErrModelBusy {
 				lateBusy = upstream.NewModelBusyError(lateBusy.Status, lateBusy.Msg, responseHeaders)
+				st.upstreamError(lateBusy.Kind, lateBusy.Msg)
 				credit, _, hasCredit := usageCreditTotal(resp)
 				recordAttempt(acct.UID, usageDeltaFromResponse(resp), credit, hasCredit, attemptStarted, 0)
 				releaseHeld()
-				d := lateBusy.RetryAfter
-				if d <= 0 {
-					d = policy.BaseDelay
-				}
-				writeModelBusy(w, lateBusy.Msg, "upstream reported model busy after the first event; generation was not replayed", d)
-				st.status = 429
-				st.outcome = reqlog.OutcomeHTTPError
-				return
-			}
-			if budget != nil && budget.ctx.Err() != nil {
-				releaseHeld()
-				finishBusy("busy retry budget expired or request cancelled")
+				busyHintUntil = time.Now().Add(lateBusy.RetryAfter)
+				finishBusy(busyUpstream) // 已有生成事件，不可重放。
 				return
 			}
 			var modelLimit *upstream.Error
 			if errors.As(err, &modelLimit) && upstream.IsModelRateLimit(modelLimit.Msg) {
+				st.upstreamError(modelLimit.Kind, modelLimit.Msg)
 				if delay, ok := upstream.ParseRetryAfter(responseHeaders); ok {
 					modelLimit.RetryAfter = delay
 				}
@@ -1547,16 +1555,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if st.hasCache {
 			cacheMissWarn.noteCacheTokens(bareModel, st.promptTokens, st.cacheHit, st.cacheMiss)
 		}
-		writeJSON(w, http.StatusOK, resp)
-		st.status = http.StatusOK
-		st.outcome = reqlog.OutcomeSuccess
-		st.toks = completionTokens(resp)
-		// 非流式同理：聚合成功（无 error 帧、非空流）才算这一跳成功，事后才记成功/绑粘性。
-		h.cfg.Pool.NoteSuccess(acct.UID)
-		h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
-		if sessKey != "" && h.cfg.Session != nil {
-			h.cfg.Session.Bind(sessKey, acct.UID)
+		if stopAttempt() {
+			return
 		}
+		writeJSON(w, http.StatusOK, resp)
+		if obs.writeFailed {
+			st.interrupt(obs.status)
+			return
+		}
+		st.toks = completionTokens(resp)
+		commitSuccess(acct.UID)
 		// 成本账本（非流式）：从聚合响应的 usage 取 credit 与 token 总数。
 		if hasCredit {
 			st.credit = credit
@@ -1583,8 +1591,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// gateway_hint（末端透传）：上游错误按 Kind + 原文 + 请求形态判定；本地调度类
 	// 错误（无上游原文）固定 no_healthy_account hint。
 	hint := upstream.NoHealthyAccountHint()
-	if budget != nil && budget.ctx.Err() != nil {
-		finishBusy("busy retry budget expired or request cancelled")
+	if stopAttempt() {
 		return
 	}
 	// upstreamMsgPassed 记录 error.message 是否已被上游原文占据：模型级阻塞分支
