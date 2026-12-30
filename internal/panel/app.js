@@ -517,12 +517,13 @@ function renderAccounts(list) {
       '</span></td>' +
       '<td class="num" style="color:var(--ink-3)">' + ago(s.last_success) + '</td>' +
       '<td class="acts">' +
+        '<button class="xs ghost" data-a="history" data-u="' + esc(s.uid) + '">历史</button>' +
         '<button class="xs ghost" data-a="priority" data-u="' + esc(s.uid) + '" data-priority="' + (s.priority || 0) + '" title="数值越大越优先；已有会话保持绑定">优先级 ' + (s.priority || 0) + '</button>' +
         // 企业版无个人成长体系（签到 400「企业账号不支持该操作」/ 成长任务 403）：
         // 不渲染「签到」「任务」按钮，只留「额度」——点它走 /balance，企业额度由
         // upstream 的 get-enterprise-user-usage 口径填充。
         (s.enterprise ? '' :
-          '<button class="xs ghost" data-a="checkin" data-u="' + esc(s.uid) + '"' + (s.checkin_done ? ' title="今日已签到；点击可重新签到并刷新余额"' : '') + '>' + (s.checkin_done ? '已签' : '签到') + '</button>') +
+          '<button class="xs ghost" data-a="checkin" data-u="' + esc(s.uid) + '"' + (s.checkin_done ? ' title="今日已签到，点击只刷新余额"' : '') + '>' + (s.checkin_done ? '已签' : dailyPending(s.daily) ? '待确认' : '签到') + '</button>') +
         '<button class="xs ghost" data-a="balance" data-u="' + esc(s.uid) + '"' + (s.enterprise ? ' title="刷新企业版已分配额度（上游 get-enterprise-user-usage）"' : '') + '>' + (s.enterprise ? '额度' : '余额') + '</button>' +
         (s.enterprise ? '' :
           '<button class="xs ghost" data-a="tasks" data-u="' + esc(s.uid) + '">任务</button>') +
@@ -571,6 +572,40 @@ function renderModelLocks(rows) {
   }
 }
 
+function dailyPending(d) { return !!d && ['pending','retryable','sending'].includes(d.state); }
+function operationText(ev) {
+  const kinds = {checkin:'签到',login:'登录',import:'导入',refresh:'续期',balance:'余额',account:'账号',network:'网络',upstream:'上游',chat:'对话'};
+  const states = {sending:'已发起',checked:'成功',already:'今日已签',pending:'待确认',retryable:'回执未确认',unsupported:'暂不支持',ended:'活动未开放或已结束',failed:'失败',success:'成功',recovered:'已恢复'};
+  const award = ev.state === 'checked' ? (ev.credit == null ? ' · 收益未知' : ' · +' + ev.credit + ' 积分') : '';
+  return (kinds[ev.kind] || '操作') + ' ' + (states[ev.state] || '未知') + award;
+}
+function dailySummary(rows) {
+  let done=0, pending=0, credit=0, unknown=0;
+  const counts = new Map();
+  for (const s of rows) {
+    const d = s.daily || {};
+    if (d.probes || d.writes || d.checks) {
+      const region = d.realm === 'global' ? '国际' : '国内';
+      const c = counts.get(region) || [0,0,0];
+      c[0] += (d.probes || 0); c[1] += (d.writes || 0); c[2] += (d.checks || 0);
+      counts.set(region, c);
+    }
+    if (s.checkin_done) done++;
+    if (dailyPending(d)) pending++;
+    if (d.state === 'checked') {
+      if (d.credit == null) unknown++; else credit += d.credit;
+    }
+  }
+  if (!done && !pending && !counts.size) return '';
+  const detail = Array.from(counts, ([k,c]) => ' · ' + k + '探查/提交/复查 ' + c.join('/')).join('');
+  return '今日已签 ' + done + ' · 已确认新增 ' + credit + ' 积分' + (unknown ? ' · 收益未知 ' + unknown : '') + (pending ? ' · 待确认 ' + pending : '') + detail;
+}
+async function showAccountHistory(uid) {
+  const {events} = await api('accounts/' + encodeURIComponent(uid) + '/history');
+  $('accountEvents').textContent = (events || []).map(ev => (ev.at ? new Date(ev.at).toLocaleString() : '时间未知') + '  ' + operationText(ev)).join('\n') || '暂无记录';
+  $('accountHistory').showModal();
+}
+
 async function loadOverview(quiet) {
   try {
     const d = await api('overview');
@@ -591,7 +626,7 @@ async function loadOverview(quiet) {
     $('navState').textContent = d.healthy > 0 ? '服务正常' : (d.total ? '无可用账号' : '待添加账号');
     const p = $('navPulse');
     p.className = 'pulse' + (d.healthy > 0 ? '' : (d.total ? ' warn' : ' bad'));
-    $('accNote').textContent = d.in_flight_full ? d.in_flight_full + ' 个账号在途占满' : '';
+    $('accNote').textContent = [d.in_flight_full ? d.in_flight_full + ' 个账号在途占满' : '', dailySummary(d.accounts || [])].filter(Boolean).join(' · ');
     const up = Math.floor(d.uptime_sec);
     $('subMeta').textContent = '运行 ' + (up >= 86400 ? Math.floor(up / 86400) + ' 天 ' : '') + Math.floor(up % 86400 / 3600) + ' 时 ' + Math.floor(up % 3600 / 60) + ' 分';
     renderAccounts(d.accounts || []);
@@ -620,9 +655,12 @@ $('accBody').addEventListener('click', async ev => {
     if (a === 'priority') {
       await api('accounts/' + encodeURIComponent(u) + '/priority', { method: 'POST', body: JSON.stringify({ priority }) });
       toast('优先级已更新为 ' + priority, 'ok');
+    } else if (a === 'history') {
+      await showAccountHistory(u);
     } else if (a === 'checkin') {
       const r = await api('accounts/' + encodeURIComponent(u) + '/checkin', { method: 'POST' });
-      toast('签到完成' + (r.credits != null ? '，积分 ' + r.credits + (r.credits_total > 0 ? '/' + r.credits_total : '') : '') + (r.checkin_message ? '（' + r.checkin_message + '）' : ''), 'ok');
+      const result = operationText({kind:'checkin',state:r.checkin_state,credit:r.checkin_credit});
+      toast(result + (r.balance_error ? '，' + r.balance_error : r.credits != null ? '，余额 ' + r.credits : ''), r.checkin_done && !r.balance_error ? 'ok' : 'err');
     } else if (a === 'balance') {
       const r = await api('accounts/' + encodeURIComponent(u) + '/balance', { method: 'POST' });
       toast('余额已更新：' + r.credits + (r.credits_total > 0 ? ' / ' + r.credits_total : ''), 'ok');
@@ -1079,6 +1117,7 @@ const CFG_MAP = {
   checkin_hours: ['schedule', 'checkin_hours'], checkin_enabled: ['schedule', 'checkin_enabled'], growth_hours: ['schedule', 'growth_hours'], growth_enabled: ['schedule', 'growth_enabled'],
   travel_hours: ['schedule', 'travel_hours'], travel_enabled: ['schedule', 'travel_enabled'],
   activity_hours: ['schedule', 'activity_hours'], activity_enabled: ['schedule', 'activity_enabled'],
+  maintenance_window: ['schedule','maintenance_window'], refresh_within_hours: ['schedule','refresh_within_hours'], global_checkin: ['schedule','global_checkin'],
   keepalive_hours: ['schedule', 'keepalive_hours'], keepalive_enabled: ['schedule', 'keepalive_enabled'],
   balance_refresh_enabled: ['schedule', 'balance_refresh_enabled'], balance_refresh_minutes: ['schedule', 'balance_refresh_minutes'],
   include_disabled_in_tasks: ['schedule', 'include_disabled_in_tasks'],
@@ -1117,7 +1156,7 @@ const CFG_MAP = {
  * 刻意不含 api_key：清空它 = 关闭整个鉴权，误触代价是网关变成无鉴权公开服务。
  * 该字段（以及提示文案"留空 = 不鉴权"与现状不符的问题）单独处理。
  */
-const CLEARABLE_CFG = new Set(['user_agent', 'prompt_file']);
+const CLEARABLE_CFG = new Set(['user_agent', 'prompt_file', 'maintenance_window']);
 
 /* 快过期路由策略（v1.15.5）：pool.expiry_strategy = off / weighted / strict。
  *

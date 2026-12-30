@@ -669,6 +669,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	if p.cfg.Pool != nil {
 		p.cfg.Pool.Add(a)
 		p.cfg.Pool.Revive(a.UID)
+		p.cfg.Pool.NoteOperation(a.UID, "login", "success")
 	}
 	up := p.cfg.Upstream
 	if up != nil && p.cfg.Egress != nil {
@@ -681,7 +682,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		stopped := false
 		note := func(err error) {
 			if err != nil {
-				checkinMsg = joinMsg(checkinMsg, err.Error())
+				checkinMsg = joinMsg(checkinMsg, "账号激活或试用状态未确认")
 				var ee *egress.EgressError
 				if errors.As(err, &ee) {
 					stopped = true
@@ -696,16 +697,19 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 				note(err)
 			}
 		} else if !a.IsEnterprise() {
-			note(up.DailyCheckin(a))
+			if p.cfg.Pool != nil {
+				d := p.maintenance().CheckinWith(ctx, a, up, false)
+				checkinMsg = checkinMessage(d.State)
+			} else {
+				note(up.DailyCheckin(a))
+			}
 		}
 		if !stopped {
-			if rm, tt, err := up.UserResource(a); err == nil {
-				remain, total = rm, tt
-				if p.cfg.Pool != nil {
-					p.cfg.Pool.ReenableIfCredits(a.UID, rm, tt)
-				}
+			b, err := up.BalanceSnapshot(a, p.expiringSoonWindow())
+			if err == nil && (p.cfg.Pool == nil || p.cfg.Pool.ApplyFreshBalance(a, b.Epoch, b.Revision, b.Remain, b.Total, b.Expiring, b.Batches, true)) {
+				remain, total = b.Remain, b.Total
 			} else {
-				note(err)
+				checkinMsg = joinMsg(checkinMsg, "余额未更新")
 			}
 		}
 	}

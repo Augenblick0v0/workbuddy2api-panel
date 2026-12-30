@@ -204,6 +204,7 @@ func main() {
 		log.Fatalf("egress startup: %s", err)
 	}
 	up.InstallEgress(eg)
+	up.OnRefresh = func(uid, state string) { p.NoteOperation(uid, "refresh", state) }
 	p.SetRouteAvailable(eg.Available)
 	defer eg.CloseIdleConnections()
 
@@ -227,6 +228,7 @@ func main() {
 		// 保号类四任务是否覆盖禁用账号（缺省 false = 禁用即跳过，保持既有行为）。
 		IncludeDisabledInTasks: cfg.Schedule.IncludeDisabledInTasks,
 	})
+	sch.SetMaintenance(cfg.Schedule.MaintenanceWindow, cfg.Schedule.RefreshWithin, cfg.Schedule.GlobalCheckin)
 	switch {
 	case !cfg.Schedule.CheckinEnabled:
 		log.Printf("签到已禁用（schedule.checkin_enabled=false）")
@@ -569,6 +571,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		!newCfg.Schedule.ActivityEnabled, !newCfg.Schedule.KeepaliveEnabled, !newCfg.Schedule.BlackcatEnabled,
 		!newCfg.Schedule.GrowthEnabled)
 	sch.SetBalanceInterval(newCfg.BalanceRefreshInterval)
+	sch.SetMaintenance(newCfg.Schedule.MaintenanceWindow, newCfg.Schedule.RefreshWithin, newCfg.Schedule.GlobalCheckin)
 	sch.SetIncludeDisabledInTasks(newCfg.Schedule.IncludeDisabledInTasks)
 
 	return restartRequiredFields(newCfg), nil

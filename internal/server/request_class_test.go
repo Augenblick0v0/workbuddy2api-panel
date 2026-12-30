@@ -7,11 +7,13 @@ import (
 
 func TestClassifyChat(t *testing.T) {
 	const text = `{"messages":[{"content":"中文 image_url"},{"content":null}],"tools":[{"description":"abc"}]}`
-	for _, delta := range []int{-1, 0, 1} {
-		b := []byte(text + strings.Repeat(" ", 256+delta-len(text)))
-		c, e := classifyChat(b, 256)
-		if e != nil || c.Bytes != int64(len(b)) || c.HasImage || c.RequireHigh != (delta > 0) {
-			t.Fatalf("delta %d: %+v %v", delta, c, e)
+	for _, limit := range []int{256, 256 << 10} {
+		for _, delta := range []int{-1, 0, 1} {
+			b := []byte(text + strings.Repeat(" ", limit+delta-len(text)))
+			c, e := classifyChat(b, int64(limit))
+			if e != nil || c.Bytes != int64(len(b)) || c.HasImage || c.RequireHigh != (delta > 0) {
+				t.Fatalf("delta %d: %+v %v", delta, c, e)
+			}
 		}
 	}
 	for _, v := range []string{`"https://example.invalid/i"`, `{"url":"data:image/png;base64,QQ=="}`} {

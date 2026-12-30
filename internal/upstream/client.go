@@ -220,10 +220,6 @@ func isPromptTooLongStatus(status int) bool {
 		status == http.StatusRequestEntityTooLarge
 }
 
-// alreadyCheckinMarkers "今天已签到"关键词（上游对重复签到返回 code!=0，
-// 实测 code=10001/14001 "今天已签到"/"今日已签到"）。只对 *Error.Msg 做包含匹配，
-// 网络层/解析层错误不在此识别（见 IsAlreadyCheckin）。
-var alreadyCheckinMarkers = []string{"已签到", "already"}
 var badParamsMarkerCode = `"code":11101`
 
 // softRateResetLoc 上游 429 6004 文案中的重置时间固定按 UTC+8 解释（上游文案如此，
@@ -706,6 +702,8 @@ type apiEnvelope struct {
 
 // Client 上游 HTTP 客户端。Base 字段可覆盖便于测试。
 type Client struct {
+	balanceGroup workgroup.Group[balanceKey, Balance]
+	OnRefresh    func(string, string)
 	refreshGroup workgroup.Group[maintenanceKey, struct{}]
 	HTTP         *http.Client
 	PublicHTTP   *http.Client
@@ -1044,8 +1042,6 @@ func (c *Client) doJSON(req *http.Request, a *auth.Auth) (json.RawMessage, error
 	return env.Data, nil
 }
 
-// RefreshToken 刷新 access token；成功时更新 a 的字段（缺省值保留旧值），
-// 调用方负责 SaveAtomic。全程持 a 锁，防止并发 SaveAtomic 读半更新 token。
 // refreshIOTimeout 刷新端点网络 I/O 上限（两段式锁外执行，防上游 hang 长占锁）。
 const refreshIOTimeout = 30 * time.Second
 
@@ -1084,7 +1080,17 @@ func (c *Client) RefreshTokenContext(parent context.Context, a *auth.Auth) error
 			defer h.Release()
 			route = c.ForRoute(h)
 		}
-		return struct{}{}, route.refreshOnce(ctx, a, key)
+		err = route.refreshOnce(ctx, a, key, c)
+		if c.OnRefresh != nil && ctx.Err() == nil {
+			if epoch, _ := a.Revision(); epoch == key.epoch {
+				state := "success"
+				if err != nil {
+					state = "failed"
+				}
+				c.OnRefresh(a.UID, state)
+			}
+		}
+		return struct{}{}, err
 	})
 	return err
 }
@@ -1107,7 +1113,7 @@ func (c *Client) maintenanceKey(a *auth.Auth) maintenanceKey {
 	}
 	return k
 }
-func (c *Client) refreshOnce(parent context.Context, a *auth.Auth, key maintenanceKey) (retErr error) {
+func (c *Client) refreshOnce(parent context.Context, a *auth.Auth, key maintenanceKey, owner *Client) (retErr error) {
 	// 第 1 段（锁内）：读快照。
 	a.Lock()
 	rtSnapshot := a.RefreshToken
@@ -1162,6 +1168,9 @@ func (c *Client) refreshOnce(parent context.Context, a *auth.Auth, key maintenan
 		return fmt.Errorf("refresh_failed: no accessToken in response — re-login required")
 	}
 
+	if owner.maintenanceKey(a) != key {
+		return fmt.Errorf("refresh binding changed")
+	}
 	// 第 2 段（锁内）：校验快照一致后写回。
 	a.Lock()
 	defer a.Unlock()
@@ -2268,9 +2277,42 @@ func (c *Client) UserResourceDetailedWithExpiry(a *auth.Auth, soon time.Duration
 	return remain, total, expiring, earliestAt, earliestRemaining, err
 }
 
-// UserResourceBatches returns the available dated balances from the same
-// billing response as the aggregate. No billing calls occur during selection.
-func (c *Client) UserResourceBatches(a *auth.Auth, soon time.Duration) (remain, total, expiring int64, batches []credits.Batch, err error) {
+type balanceKey struct {
+	maintenanceKey
+	revision uint64
+	soon     time.Duration
+}
+type Balance struct {
+	Remain, Total, Expiring int64
+	Batches                 []credits.Batch
+	Epoch, Revision         uint64
+}
+
+// BalanceSnapshot only shares concurrent reads with matching credentials, route and expiry window.
+func (c *Client) BalanceSnapshot(a *auth.Auth, soon time.Duration) (Balance, error) {
+	k := c.maintenanceKey(a)
+	_, rev := a.Revision()
+	key := balanceKey{k, rev, soon}
+	b, err := c.balanceGroup.Do(context.Background(), key, func(context.Context) (Balance, error) {
+		r, t, x, parts, err := c.readBatches(a, soon)
+		return Balance{r, t, x, parts, k.epoch, rev}, err
+	})
+	if err != nil {
+		return Balance{}, err
+	}
+	if epoch, v := a.Revision(); epoch != k.epoch || v != rev || c.maintenanceKey(a) != k {
+		return Balance{}, fmt.Errorf("balance changed while reading")
+	}
+	b.Batches = append([]credits.Batch(nil), b.Batches...)
+	return b, nil
+}
+
+// UserResourceBatches returns dated balances from the aggregate billing response.
+func (c *Client) UserResourceBatches(a *auth.Auth, soon time.Duration) (int64, int64, int64, []credits.Batch, error) {
+	b, err := c.BalanceSnapshot(a, soon)
+	return b.Remain, b.Total, b.Expiring, b.Batches, err
+}
+func (c *Client) readBatches(a *auth.Auth, soon time.Duration) (remain, total, expiring int64, batches []credits.Batch, err error) {
 	// 企业版额度不在「个人资源包」体系内：get-user-resource* 对 enterpriseId 非空账号
 	// 恒返回空 Accounts（实测 code 0 且 Accounts null），故分流到企业口径端点。
 	if a.IsEnterprise() {
@@ -2422,12 +2464,7 @@ func IsAlreadyCheckin(err error) bool {
 	if !errors.As(err, &ue) {
 		return false
 	}
-	for _, m := range alreadyCheckinMarkers {
-		if strings.Contains(ue.Msg, m) || strings.Contains(strings.ToLower(ue.Msg), strings.ToLower(m)) {
-			return true
-		}
-	}
-	return false
+	return dailyState(ue.Msg) == "already"
 }
 
 func truncate(s string, n int) string {

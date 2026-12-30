@@ -142,6 +142,7 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			errTotal = int64(s.ErrCount)
 		}
 		e := &entry{
+			maintenance:      s.Maintenance,
 			a:                &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
 			credits:          s.Credits,
 			creditsTotal:     s.CreditsTotal,
@@ -286,6 +287,7 @@ func (p *Pool) stateOverviewLocked() stateFile {
 	for uid, e := range p.byUID {
 		b := e.nextBatch(now)
 		s := stateAccount{
+			Maintenance:              e.maintenance.clone(),
 			Batches:                  append([]credits.Batch(nil), e.batches...),
 			SpentMicros:              e.spentMicros,
 			Credits:                  e.credits,

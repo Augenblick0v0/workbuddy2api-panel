@@ -62,6 +62,7 @@ type TokenUsageDelta struct {
 
 // Status 单个账号对外暴露的状态（脱敏）。
 type Status struct {
+	Daily         Daily  `json:"daily"`
 	Health        string `json:"health"`
 	HealthLabel   string `json:"health_label"`
 	InFlightLimit int    `json:"in_flight_limit"`
@@ -185,6 +186,7 @@ type modelCostEntry struct {
 	Samples   int
 }
 type entry struct {
+	maintenance  Maintenance
 	networkUntil time.Time
 	a            *auth.Auth
 	credits      int64
@@ -423,15 +425,16 @@ func (e *entry) fallbackKind(now time.Time) string {
 
 // stateAccount 单个账号的持久化状态（JSON tag 全小写下划线，向后兼容：缺字段零值）。
 type stateAccount struct {
-	Credits      int64     `json:"credits"`
-	CreditsTotal int64     `json:"credits_total,omitempty"`
-	Disabled     bool      `json:"disabled"`
-	Priority     int       `json:"priority,omitempty"`
-	Paused       bool      `json:"paused,omitempty"`
-	Reason       string    `json:"reason,omitempty"`
-	Until        time.Time `json:"until,omitempty"`
-	CoolKind     CoolKind  `json:"cool_kind"`
-	SuccessCount int64     `json:"success_count,omitempty"`
+	Maintenance  Maintenance `json:"maintenance"`
+	Credits      int64       `json:"credits"`
+	CreditsTotal int64       `json:"credits_total,omitempty"`
+	Disabled     bool        `json:"disabled"`
+	Priority     int         `json:"priority,omitempty"`
+	Paused       bool        `json:"paused,omitempty"`
+	Reason       string      `json:"reason,omitempty"`
+	Until        time.Time   `json:"until,omitempty"`
+	CoolKind     CoolKind    `json:"cool_kind"`
+	SuccessCount int64       `json:"success_count,omitempty"`
 	// err_total 累计错误计数。旧版 err_count（连续错误）仍可读：加载时映射到 err_total，
 	// 仅作一次性迁移，不再回写 err_count。
 	ErrTotal    int64     `json:"err_total,omitempty"`

@@ -605,8 +605,8 @@ func TestSetIncludeDisabledInTasksHot(t *testing.T) {
 
 	s.SetIncludeDisabledInTasks(true)
 	s.RunCheckinNow()
-	if got := f.checkinCalls.Load(); got != 3 {
-		t.Errorf("热更新后 checkin calls=%d want 3（1 + u1 + u2）", got)
+	if got := f.checkinCalls.Load(); got != 2 || !p.Maintenance("u2").Daily.Done() {
+		t.Errorf("热更新后仅补签 u2，不重复提交 u1，累计写入 %d 次", got)
 	}
 }
 
@@ -673,7 +673,6 @@ func TestPausedVsDisabledTaskParticipation(t *testing.T) {
 		t.Errorf("checkin calls=%d want 2（正常 + 暂停参与；禁用跳过）", got)
 	}
 }
-
 
 // TestPausedStillTravels 暂停号照常跑旅行：旅行是纯 RPC（状态/派出/领奖 +
 // 领养前置上报），不发模型对话，与「让位防风控」不冲突——唯一被跳过的

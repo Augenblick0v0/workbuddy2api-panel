@@ -135,3 +135,28 @@ func TestEncodeThresholds(t *testing.T) {
 		}
 	}
 }
+
+func TestDesktopThresholdAndLargeBodies(t *testing.T) {
+	for _, n := range []int{1023, 1024, 1025, 1 << 20, 5 << 20} {
+		raw := bytes.Repeat([]byte("a"), n)
+		wire, ok := Encode(raw, 1024, 10)
+		if ok != (n >= 1024) {
+			t.Fatal(n, ok)
+		}
+		if ok {
+			if len(wire)*10 > 9*n {
+				t.Fatal(n, len(wire))
+			}
+			r, e := gzip.NewReader(bytes.NewReader(wire))
+			if e != nil {
+				t.Fatal(e)
+			}
+			out, e := io.ReadAll(r)
+			r.Close()
+			if e != nil || !bytes.Equal(out, raw) {
+				t.Fatal(n, e)
+			}
+		}
+		t.Logf("raw=%d wire=%d", n, len(wire))
+	}
+}

@@ -154,6 +154,10 @@ func (p *Pool) NoteNetwork(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e := p.byUID[uid]; e != nil {
+		if time.Now().After(e.networkUntil) {
+			e.note("network", "failed")
+			p.dirty.Store(true)
+		}
 		e.networkUntil = time.Now().Add(time.Minute)
 	}
 }
@@ -164,6 +168,9 @@ func (p *Pool) NoteError(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
+		if !e.lastErr.After(e.lastSuccess) {
+			e.note("upstream", "failed")
+		}
 		e.errTotal++
 		e.lastErr = time.Now()
 		p.recordBreakerFailureLocked(e)
@@ -184,6 +191,9 @@ func (p *Pool) NoteSuccess(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
+		if !e.networkUntil.IsZero() || e.lastErr.After(e.lastSuccess) {
+			e.note("chat", "recovered")
+		}
 		e.networkUntil = time.Time{}
 		e.successCount++
 		e.lastSuccess = time.Now()
@@ -232,6 +242,7 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 		return
 	}
 	if credit > 0 {
+		e.a.InvalidateBalance()
 		e.spend(credit, time.Now())
 	}
 	if e.modelCost == nil {
@@ -539,7 +550,12 @@ func (p *Pool) List() []Status {
 func (p *Pool) statusOf(uid string, e *entry) Status {
 	now := time.Now()
 	b := e.nextBatch(now)
-	st := Status{
+	daily := e.maintenance.Daily
+	daily.Credit = copyCredit(daily.Credit)
+	if daily.Day != now.Format(time.DateOnly) || daily.Realm != e.a.Realm() {
+		daily = Daily{}
+	}
+	st := Status{Daily: daily,
 		UID: uid,
 		// 限额台账（issue #36）：仅「带解析时间 6004 的模型级软冷却」仍在生效时非空，
 		// 每模型一行（modelCooldowns 内未到期的条目），多模型同时限流全部展示。
@@ -561,7 +577,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Priority:                 e.priority,
 		SuccessCount:             e.successCount,
 		ErrTotal:                 e.errTotal,
-		CheckinDone:              e.lastCheckinDay == now.Format("2006-01-02"),
+		CheckinDone:              daily.Done() || (e.maintenance.Daily.Day == "" && e.lastCheckinDay == now.Format(time.DateOnly)),
 		TokenUsage:               e.tokenUsage,
 		LastSuccessTime:          e.lastSuccess,
 		LastErrTime:              e.lastErr,

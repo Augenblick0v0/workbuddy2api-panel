@@ -13,6 +13,7 @@ package panel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -189,6 +190,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/resume", p.withAuth(p.accountResume))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/priority", p.withAuth(p.accountPriority))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/checkin", p.withAuth(p.accountCheckin))
+	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/history", p.withAuth(p.accountHistory))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/balance", p.withAuth(p.accountBalance))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.withAuth(p.accountRemove))
 	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/tasks", p.withAuth(p.accountTasks))
@@ -496,6 +498,7 @@ func (p *Panel) accountRevive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.cfg.Pool.Revive(uid)
+	p.cfg.Pool.NoteOperation(uid, "account", "recovered")
 	log.Printf("panel: revive uid=%s（人工清除禁用/冷却/熔断）", uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -536,8 +539,31 @@ func (p *Panel) accountResume(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// accountCheckin 单号签到：DailyCheckin + 余额查询解冻（已签到等业务错误不阻塞余额刷新），
-// 与 scheduler.RunCheckinNow 的单号语义一致。
+func (p *Panel) maintenance() *scheduler.Scheduler {
+	if p.cfg.Scheduler != nil {
+		return p.cfg.Scheduler
+	}
+	return scheduler.New(scheduler.Config{Pool: p.cfg.Pool, Upstream: p.cfg.Upstream, ExpiringSoonWindow: p.expiringSoonWindow()})
+}
+func (p *Panel) accountHistory(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	if p.cfg.Pool.AuthByUID(uid) == nil {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": p.cfg.Pool.Maintenance(uid).History})
+}
+func balanceMessage(err error) string {
+	var ee *egress.EgressError
+	if errors.As(err, &ee) {
+		return "余额未更新 · " + ee.Code
+	}
+	return "余额未更新"
+}
+func checkinMessage(state string) string {
+	return map[string]string{"already": "今日已签到", "pending": "签到结果待确认", "sending": "签到结果待确认", "retryable": "回执待复查", "ended": "活动未开放或已结束", "unsupported": "当前账号或活动不支持签到", "failed": "签到失败"}[state]
+}
+
 func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	a := p.cfg.Pool.AuthByUID(uid)
@@ -545,41 +571,23 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
-	checkinMsg := ""
-	checkinDone := false
-	// 企业版无签到体系（上游 400 code 10001「企业账号不支持该操作」）：不发起该调用，
-	// 端点退化为「刷新额度」——企业额度走 get-enterprise-user-usage 口径（见 upstream）。
-	// 前端对企业号不渲染「签到」按钮；此处是 API 侧防御（外部脚本/旧缓存前端仍可能调用）。
-	if a.IsEnterprise() {
-		checkinMsg = "企业账号无签到体系（已跳过签到，仅刷新额度）"
-	} else if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
-		checkinMsg = err.Error() // "今天已签到"等业务错误照常查余额
-		// 幂等拒绝同样是「今日已签」，标记后按钮显示「已签」。
-		if upstream.IsAlreadyCheckin(err) {
-			p.cfg.Pool.NoteCheckinDone(uid)
-			checkinDone = true
-		}
-	} else {
-		p.cfg.Pool.NoteCheckinDone(uid)
-		checkinDone = true
+	s := p.maintenance()
+	d := s.Checkin(r.Context(), a, false)
+	resp := map[string]any{"ok": true, "checkin_done": d.Done(), "checkin_state": d.State, "checkin_credit": d.Credit}
+	if msg := checkinMessage(d.State); msg != "" {
+		resp["checkin_message"] = msg
 	}
-	resp := map[string]any{"ok": true, "checkin_done": checkinDone}
 	if a.IsEnterprise() {
 		resp["enterprise"] = true
+		resp["checkin_message"] = "企业账号无签到体系（已跳过签到，仅刷新额度）"
 	}
-	if checkinMsg != "" {
-		resp["checkin_message"] = checkinMsg
-	}
-	remain, total, expiring, batches, err := p.cfg.Upstream.UserResourceBatches(a, p.expiringSoonWindow())
+	b, err := s.UpdateBalance(a, true)
 	if err != nil {
-		resp["balance_error"] = err.Error()
-		writeJSON(w, http.StatusOK, resp)
-		return
+		resp["balance_error"] = balanceMessage(err)
+	} else {
+		resp["credits"] = b.Remain
+		resp["credits_total"] = b.Total
 	}
-	p.cfg.Pool.ApplyCreditBatches(uid, remain, total, expiring, batches, true)
-	resp["credits"] = remain
-	resp["credits_total"] = total
-	log.Printf("panel: checkin uid=%s msg=%q credits=%d/%d", uid, checkinMsg, remain, total)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -591,13 +599,12 @@ func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
-	remain, total, expiring, batches, err := p.cfg.Upstream.UserResourceBatches(a, p.expiringSoonWindow())
+	b, err := p.maintenance().UpdateBalance(a, false)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "user resource: "+err.Error())
+		writeErr(w, http.StatusBadGateway, balanceMessage(err))
 		return
 	}
-	p.cfg.Pool.ApplyCreditBatches(uid, remain, total, expiring, batches, false)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "credits": remain, "credits_total": total})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "credits": b.Remain, "credits_total": b.Total})
 }
 
 // accountRemove 移除账号：先出池（立即落盘 state），再删 auth 文件。

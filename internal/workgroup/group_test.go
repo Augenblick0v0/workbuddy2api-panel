@@ -30,3 +30,15 @@ func TestAbandonedWorkDoesNotRemoveReplacement(t *testing.T) {
 		t.Fatal(v, e)
 	}
 }
+
+func TestPanicReleasesKey(t *testing.T) {
+	var g Group[int, int]
+	_, e := g.Do(context.Background(), 1, func(context.Context) (int, error) { panic("private detail") })
+	if e == nil || e.Error() != "shared operation panicked" {
+		t.Fatal(e)
+	}
+	v, e := g.Do(context.Background(), 1, func(context.Context) (int, error) { return 42, nil })
+	if e != nil || v != 42 {
+		t.Fatal(v, e)
+	}
+}

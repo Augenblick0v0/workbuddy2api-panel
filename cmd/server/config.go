@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
 	"net"
 	"os"
 	"path/filepath"
@@ -92,12 +93,15 @@ type Config struct {
 	} `json:"cooldown"`
 
 	Schedule struct {
-		CheckinHours   []int `json:"checkin_hours"`   // [9,21]
-		TravelHours    []int `json:"travel_hours"`    // [9,21]
-		ActivityHours  []int `json:"activity_hours"`  // [10]
-		KeepaliveHours []int `json:"keepalive_hours"` // [22]
-		BlackcatHours  []int `json:"blackcat_hours"`  // [23] 夜猫子窗口（23:00–08:00 计数）
-		GrowthHours    []int `json:"growth_hours"`    // [1] 成长任务队列（Sequential 族每日零点解锁，01:00 自动扫描执行）
+		MaintenanceWindow string `json:"maintenance_window"`
+		RefreshWithin     int    `json:"refresh_within_hours"`
+		GlobalCheckin     bool   `json:"global_checkin"`
+		CheckinHours      []int  `json:"checkin_hours"`   // [9,21]
+		TravelHours       []int  `json:"travel_hours"`    // [9,21]
+		ActivityHours     []int  `json:"activity_hours"`  // [10]
+		KeepaliveHours    []int  `json:"keepalive_hours"` // [22]
+		BlackcatHours     []int  `json:"blackcat_hours"`  // [23] 夜猫子窗口（23:00–08:00 计数）
+		GrowthHours       []int  `json:"growth_hours"`    // [1] 成长任务队列（Sequential 族每日零点解锁，01:00 自动扫描执行）
 		// CheckinEnabled/TravelEnabled/ActivityEnabled/KeepaliveEnabled/BlackcatEnabled 显式禁用开关（缺省 true）。
 		//
 		// 为什么用独立 bool 而不是空数组/哨兵值表意"禁用"：
@@ -316,6 +320,7 @@ func Default() *Config {
 	c.Schedule.CheckinHours = []int{9, 21}
 	c.Schedule.TravelHours = []int{9, 21}
 	c.Schedule.ActivityHours = []int{10}
+	c.Schedule.RefreshWithin = 24
 	c.Schedule.KeepaliveHours = []int{22}
 	c.Schedule.BlackcatHours = []int{23}
 	c.Schedule.GrowthHours = []int{1}
@@ -684,6 +689,12 @@ func (c *Config) normalize() error {
 			c.Schedule.BalanceRefreshMinutes = 5
 		}
 		c.BalanceRefreshInterval = time.Duration(c.Schedule.BalanceRefreshMinutes) * time.Minute
+	}
+	if _, err := scheduler.ParseWindow(c.Schedule.MaintenanceWindow); err != nil {
+		return err
+	}
+	if c.Schedule.RefreshWithin < 0 || c.Schedule.RefreshWithin > 8760 {
+		return fmt.Errorf("refresh_within_hours must be 0..8760")
 	}
 	if err := c.validateScheduleHours(); err != nil {
 		return err

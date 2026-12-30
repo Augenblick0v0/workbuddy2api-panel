@@ -4,6 +4,7 @@
 package pool
 
 import (
+	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"log"
 	"strings"
 	"time"
@@ -71,7 +72,24 @@ func (p *Pool) SetCreditsDetailed(uid string, credits, total, expiring int64, ea
 func (p *Pool) ApplyCreditBatches(uid string, balance, total, expiring int64, batches []credits.Batch, revive bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e := p.byUID[uid]; e != nil {
+	p.applyBatchesLocked(p.byUID[uid], balance, total, expiring, batches, revive)
+}
+func (p *Pool) ApplyFreshBalance(a *auth.Auth, epoch, revision uint64, balance, total, expiring int64, batches []credits.Batch, revive bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.byUID[a.UID]
+	if e == nil || e.a != a {
+		return false
+	}
+	if ep, v := a.Revision(); ep != epoch || v != revision {
+		return false
+	}
+	p.applyBatchesLocked(e, balance, total, expiring, batches, revive)
+	e.maintenance.LastBalance = time.Now()
+	return true
+}
+func (p *Pool) applyBatchesLocked(e *entry, balance, total, expiring int64, batches []credits.Batch, revive bool) {
+	if e != nil {
 		balance = max(balance, 0)
 		if revive && balance > 0 && !e.disabled {
 			p.reviveCoolingLocked(e, balance, total)

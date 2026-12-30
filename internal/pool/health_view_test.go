@@ -29,3 +29,18 @@ func TestHealthDoesNotChangeLease(t *testing.T) {
 		t.Fatal(s.Health)
 	}
 }
+
+func TestBalanceCannotUndoConcurrentSpend(t *testing.T) {
+	p := New("")
+	a := &auth.Auth{UID: "fixture"}
+	p.Add(a)
+	p.SetCredits(a.UID, 100, 100)
+	epoch, rev := a.Revision()
+	p.NoteModelCost(a.UID, "sample", 2, 10)
+	if p.ApplyFreshBalance(a, epoch, rev, 100, 100, 0, nil, false) {
+		t.Fatal("spent credits restored")
+	}
+	if s, _ := p.Status(a.UID); s.Credits != 98 {
+		t.Fatal(s.Credits)
+	}
+}

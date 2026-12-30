@@ -66,7 +66,10 @@ type Config struct {
 
 // Scheduler 调度器。
 type Scheduler struct {
-	cfg Config
+	window      Window
+	globalDaily bool
+	horizon     time.Duration
+	cfg         Config
 
 	// mu/adoptTried 领养当日失败记录：uid → 自然日（CST）。门槛未达的账号当日不再重试，
 	// 避免同日多趟对上游重试轰炸；进程重启即清零（无需持久化）。
@@ -241,6 +244,7 @@ func (s *Scheduler) nextWake(now time.Time) (time.Time, []taskKind) {
 	travelHours, activityHours := s.cfg.TravelHours, s.cfg.ActivityHours
 	checkinOff, keepaliveOff, blackcatOff := s.cfg.CheckinDisabled, s.cfg.KeepaliveDisabled, s.cfg.BlackcatDisabled
 	growthHours, growthOff := s.cfg.GrowthHours, s.cfg.GrowthDisabled
+	window := s.window
 	travelOff, activityOff := s.cfg.TravelDisabled, s.cfg.ActivityDisabled
 	s.schedMu.Unlock()
 
@@ -259,7 +263,7 @@ func (s *Scheduler) nextWake(now time.Time) (time.Time, []taskKind) {
 		slots = append(slots, slot{nextFire(now, activityHours), taskActivity})
 	}
 	if !keepaliveOff {
-		slots = append(slots, slot{nextFire(now, keepaliveHours), taskKeepalive})
+		slots = append(slots, slot{window.NextFire(now, keepaliveHours), taskKeepalive})
 	}
 	if !blackcatOff {
 		slots = append(slots, slot{nextFire(now, blackcatHours), taskBlackcat})
@@ -365,6 +369,7 @@ func (s *Scheduler) waitSlot(ctx context.Context, next time.Time, step time.Dura
 // Run 主循环，阻塞直到 ctx 取消。
 // Reconfigure 触发 rearmSchedule 时提前唤醒重算（新时点/开关立即生效）。
 func (s *Scheduler) Run(ctx context.Context) {
+	go s.reviewPending(ctx)
 	for {
 		next, kinds := s.nextWake(time.Now())
 		if next.IsZero() {
@@ -414,7 +419,7 @@ func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
 			case taskActivity:
 				s.runActivity(ctx)
 			case taskKeepalive:
-				s.RunKeepaliveNow()
+				s.keepalive(ctx, true)
 			case taskBlackcat:
 				s.RunBlackcatNow()
 			case taskGrowth:
@@ -454,7 +459,6 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // 末尾追加连登管家（streak.go）：可兑换档位自动兑换 + 抽奖次数自动抽完——
 // 连登兑换按天数解锁，挂在每日签到后即「到天数那天自动完成兑换→抽奖闭环」。
 func (s *Scheduler) RunCheckinNow() {
-	expiringSoon := s.ExpiringSoonWindow()
 	includeDisabled := s.includeDisabledInTasks()
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled && !includeDisabled {
@@ -464,40 +468,15 @@ func (s *Scheduler) RunCheckinNow() {
 		if a == nil || a.RefreshTokenValue() == "" {
 			continue
 		}
-		// D4 门控：realm=global 账号无签到体系，直接跳过（不发起任何上游调用，避免风控）。
-		// 经 auth.Realm() 统一判定：逃生门（global.enabled=false）下 global 账号被降级为 cn、
-		// 按 CN 处理——这是逃生门的刻意语义（纯 CN 部署锁死一切 global），与引用处一致。
-		if a.IsGlobal() {
+		if a.IsGlobal() && !s.GlobalDaily() {
 			continue
 		}
-		// 企业版无签到体系：上游对 POST /v2/billing/meter/daily-checkin 直接
-		// 400 code 10001「企业账号不支持该操作」。跳过签到，但**不 continue**——
-		// 下方余额查询照常跑（企业额度走 get-enterprise-user-usage 口径，且是
-		// credit_floor 判定与面板额度展示的唯一数据源）。
 		if !a.IsEnterprise() {
-			if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
-				// "今天已签到"是幂等成功（上游对重复签到返回 code!=0），不再当失败打 error 行。
-				if upstream.IsAlreadyCheckin(err) {
-					s.cfg.Pool.NoteCheckinDone(st.UID)
-					log.Printf("checkin %s: 今天已签到（幂等）", logfmt.Label(st.UID, st.Nickname))
-				} else {
-					log.Printf("checkin %s: %v", logfmt.Label(st.UID, st.Nickname), err)
-				}
-				// 其余业务错误也继续走余额查询
-			} else {
-				// 首次签到成功此前静默——排查「签到到底跑没跑」时无迹可循（幂等行只在
-				// 重复触发时出现），成功也落一行。
-				s.cfg.Pool.NoteCheckinDone(st.UID)
-				log.Printf("checkin %s: 签到成功", logfmt.Label(st.UID, st.Nickname))
-			}
+			s.Checkin(context.Background(), a, false)
 		}
-		// 分桶查余额：配置窗口内的积分单独标记，同时记录最早未来到期批次。
-		remain, total, expiring, batches, err := s.cfg.Upstream.UserResourceBatches(a, expiringSoon)
-		if err != nil {
-			log.Printf("user-resource %s: %v", logfmt.Label(st.UID, st.Nickname), err)
-			continue
+		if _, err := s.UpdateBalance(a, true); err != nil {
+			log.Printf("checkin balance %s: unavailable", logfmt.Label(st.UID, st.Nickname))
 		}
-		s.cfg.Pool.ApplyCreditBatches(st.UID, remain, total, expiring, batches, true)
 	}
 	s.RunStreakBonusNow()
 }
@@ -582,7 +561,11 @@ func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
 // 12153 禁用走 Pool.NoteSessionDead 的**连续计数**语义：一次刷新失败不再立即杀号，
 // 连续 sessionDeadThreshold 次（3 次）才禁用（P0-1：13 个 disabled 号全是历史误判）。
 // 刷新成功 → ClearSessionDead 清计数（错误判定的账号有复活路径）。
-func (s *Scheduler) RunKeepaliveNow() {
+func (s *Scheduler) RunKeepaliveNow() { s.keepalive(context.Background(), false) }
+func (s *Scheduler) keepalive(ctx context.Context, automatic bool) {
+	s.schedMu.Lock()
+	window, horizon := s.window, s.horizon
+	s.schedMu.Unlock()
 	includeDisabled := s.includeDisabledInTasks()
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled && !includeDisabled {
@@ -592,7 +575,23 @@ func (s *Scheduler) RunKeepaliveNow() {
 		if a == nil || a.RefreshTokenValue() == "" {
 			continue
 		}
-		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		if automatic {
+			now := time.Now()
+			if !window.Contains(now) {
+				return
+			}
+			history := s.cfg.Pool.Maintenance(st.UID)
+			if horizon > 0 && (!a.NeedsRefresh(horizon) || (!a.NeedsRefresh(horizon/2) && now.Sub(maxTime(st.LastSuccessTime, history.LastRefresh)) < horizon/2)) {
+				continue
+			}
+			if !history.LastRefresh.IsZero() && history.LastRefresh.Truncate(time.Minute) == now.Truncate(time.Minute) {
+				continue
+			}
+		}
+		if err := s.cfg.Upstream.RefreshTokenContext(ctx, a); err != nil {
 			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			var ue *upstream.Error
 			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !st.Disabled {
@@ -618,13 +617,13 @@ func (s *Scheduler) RunKeepaliveNow() {
 // 供两类入口复用：后台周期任务（StartBalanceRefresh）与面板手动全量刷新。
 // balanceRound CAS 单飞：上一轮刷新还没跑完时跳过本轮（定时触发与面板手动触发
 // 并发重叠不再对同一账号发两次余额请求，Hub「全池刷积分加 CAS 单飞」）。
-func (s *Scheduler) RunBalanceRefreshNow() {
+func (s *Scheduler) RunBalanceRefreshNow() { s.refreshBalances(false) }
+func (s *Scheduler) refreshBalances(automatic bool) {
 	if !s.balanceRound.CompareAndSwap(false, true) {
 		return
 	}
 	defer s.balanceRound.Store(false)
 	var wg sync.WaitGroup
-	expiringSoon := s.ExpiringSoonWindow()
 	includeDisabled := s.includeDisabledInTasks()
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled && !includeDisabled {
@@ -634,6 +633,13 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 		if a == nil {
 			continue
 		}
+		if automatic {
+			m := s.cfg.Pool.Maintenance(st.UID)
+			interval := time.Duration(s.balanceInterval.Load())
+			if interval > 0 && time.Since(m.LastBalance) < interval*2 && !st.Cooling && !st.LastSuccessTime.After(m.LastBalance) {
+				continue
+			}
+		}
 		// per-uid CAS 单飞：并发触发（面板手动 + 定时）下同一账号只允许一条在途刷新。
 		if _, inflight := s.balanceInFlight.LoadOrStore(st.UID, struct{}{}); inflight {
 			continue
@@ -642,12 +648,9 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 		go func(a *auth.Auth, uid string) {
 			defer wg.Done()
 			defer s.balanceInFlight.Delete(uid)
-			remain, total, expiring, batches, err := s.cfg.Upstream.UserResourceBatches(a, expiringSoon)
-			if err != nil {
-				log.Printf("balance %s: %v", logfmt.Label(uid, a.Nickname), err)
-				return
+			if _, err := s.UpdateBalance(a, true); err != nil {
+				log.Printf("balance %s: unavailable", logfmt.Label(uid, a.Nickname))
 			}
-			s.cfg.Pool.ApplyCreditBatches(uid, remain, total, expiring, batches, true)
 		}(a, st.UID)
 		// 拟人间隔：账号间错峰启动（Hub「账号间拟人间隔护栏」）——全池同时打余额
 		// 接口是一次性流量尖峰，上游侧观感是脚本化行为。200ms~600ms 随机错峰，
@@ -691,7 +694,7 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 			case <-s.rearmBalance:
 				timer.Stop() // 间隔已变：立刻按新值重算
 			case <-timer.C:
-				s.RunBalanceRefreshNow()
+				s.refreshBalances(true)
 			}
 		}
 	}()

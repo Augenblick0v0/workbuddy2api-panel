@@ -3,6 +3,7 @@ package workgroup
 
 import (
 	"context"
+	"errors"
 	"sync"
 )
 
@@ -36,13 +37,18 @@ func (g *Group[K, V]) Do(ctx context.Context, key K, fn func(context.Context) (V
 		g.active[key] = f
 		go func() {
 			defer cancel()
+			defer func() {
+				if recover() != nil {
+					f.err = errors.New("shared operation panicked")
+				}
+				g.mu.Lock()
+				defer g.mu.Unlock()
+				if g.active[key] == f {
+					delete(g.active, key)
+				}
+				close(f.done)
+			}()
 			f.value, f.err = fn(shared)
-			g.mu.Lock()
-			defer g.mu.Unlock()
-			if g.active[key] == f {
-				delete(g.active, key)
-			}
-			close(f.done)
 		}()
 	}
 	f.waiters++

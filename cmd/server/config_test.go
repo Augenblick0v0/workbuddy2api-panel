@@ -859,3 +859,22 @@ func TestServerReadTimeout(t *testing.T) {
 		t.Error("unparsable read_timeout should fail fast")
 	}
 }
+
+func TestTransferAndMaintenanceConfig(t *testing.T) {
+	c, err := ParseConfig([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Features.ChatGzip || c.Features.GzipSavings != 10 || c.Features.GzipMinBytes != 1024 || c.Schedule.GlobalCheckin || c.Schedule.MaintenanceWindow != "" || c.Schedule.RefreshWithin != 24 {
+		t.Fatal("old config defaults")
+	}
+	c, err = ParseConfig([]byte(`{"schedule":{"refresh_within_hours":0,"maintenance_window":"23:15-01:00","global_checkin":true},"features":{"chat_gzip":true,"gzip_savings_pct":0}}`))
+	if err != nil || !c.Features.ChatGzip || c.Features.GzipSavings != 0 || !c.Schedule.GlobalCheckin || c.Schedule.RefreshWithin != 0 {
+		t.Fatal("explicit overrides", err)
+	}
+	for _, raw := range []string{`{"schedule":{"maintenance_window":"25:00-02:00"}}`, `{"schedule":{"refresh_within_hours":-1}}`, `{"features":{"gzip_savings_pct":101}}`, `{"features":{"gzip_min_bytes":0}}`} {
+		if _, err := ParseConfig([]byte(raw)); err == nil {
+			t.Fatal(raw)
+		}
+	}
+}

@@ -209,6 +209,7 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		p.cfg.Pool.NoteOperation(uid, "import", "success")
 		if existing != nil {
 			imported++
 			continue
@@ -227,13 +228,9 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 				log.Printf("panel: import global trial uid=%s 已领", uid)
 			}
 		} else {
-			if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
-				log.Printf("panel: import checkin uid=%s: %v", uid, err)
-			}
+			p.maintenance().Checkin(r.Context(), a, false)
 		}
-		if rm, tt, err := p.cfg.Upstream.UserResource(a); err == nil {
-			p.cfg.Pool.ReenableIfCredits(uid, rm, tt)
-		}
+		_, _ = p.maintenance().UpdateBalance(a, true)
 
 		imported++
 	}

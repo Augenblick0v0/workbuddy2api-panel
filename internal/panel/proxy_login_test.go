@@ -579,7 +579,7 @@ func TestProxyOAuthMaintenancePinnedRoute(t *testing.T) {
 	f.mu.Unlock()
 	state := f.start(t)
 	assertOAuthDone(t, f.poll(t, state))
-	for _, path := range []string{"/fixture/state", "/fixture/token", "/fixture/account", "/v2/billing/meter/daily-checkin", "/v2/billing/meter/get-user-resource"} {
+	for _, path := range []string{"/fixture/state", "/fixture/token", "/fixture/account", "/v2/billing/meter/checkin-activity-status", "/v2/billing/meter/daily-checkin", "/v2/billing/meter/get-user-resource"} {
 		if f.count("B", path) != 1 || f.count("A", path) != 0 {
 			t.Fatalf("pinned OAuth+maintenance path=%s A=%d B=%d", path, f.count("A", path), f.count("B", path))
 		}

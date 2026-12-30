@@ -3,14 +3,17 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
+	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
@@ -36,6 +39,9 @@ func main() {
 	}
 	sort.Strings(files)
 	up := upstream.New()
+	accounts := pool.New("")
+	defer accounts.Close()
+	daily := scheduler.New(scheduler.Config{Pool: accounts, Upstream: up})
 
 	var rows []row
 	okN, alreadyN, failN := 0, 0, 0
@@ -59,14 +65,14 @@ func main() {
 		r.uid, r.nick = a.UID, a.Nickname
 
 		// refresh 过期 token
-		if a.NeedsRefresh(2 * 3600) {
+		if a.NeedsRefresh(2 * time.Hour) {
 			if err := up.RefreshToken(a); err != nil {
 				if ue, ok := err.(*upstream.Error); ok && ue.Kind == upstream.ErrSessionDead {
 					r.status = "AUTH_INVALID"
 				} else {
 					r.status = "FAIL"
 				}
-				r.detail = "refresh: " + short(err.Error())
+				r.detail = "refresh failed"
 				rows = append(rows, r)
 				failN++
 				continue
@@ -77,22 +83,23 @@ func main() {
 			}
 		}
 
-		err = up.DailyCheckin(a)
-		switch {
-		case err == nil:
+		accounts.Add(a)
+		receipt := daily.Checkin(context.Background(), a, false)
+		switch receipt.State {
+		case "checked":
 			r.status = "OK"
 			okN++
-		default:
-			// DailyCheckin 已签到返回 code!=0 错误
-			if isAlready(err.Error()) {
-				r.status = "ALREADY"
-				r.detail = short(err.Error())
-				alreadyN++
-			} else {
-				r.status = "FAIL"
-				r.detail = short(err.Error())
-				failN++
+			r.detail = "credit unknown"
+			if receipt.Credit != nil {
+				r.detail = fmt.Sprintf("credit +%d", *receipt.Credit)
 			}
+		case "already":
+			r.status = "ALREADY"
+			alreadyN++
+		default:
+			r.status = "FAIL"
+			r.detail = receipt.State
+			failN++
 		}
 		// 顺手查余额
 		if remain, _, qerr := up.UserResource(a); qerr == nil {
@@ -115,26 +122,9 @@ func main() {
 	fmt.Printf("\ntotal=%d ok=%d already=%d fail=%d\n", len(rows), okN, alreadyN, failN)
 }
 
-// 已签判定：code 非 0 且含 "已签到"/"already"/"checkin" 等字样
-func isAlready(msg string) bool {
-	s := strings.ToLower(msg)
-	return strings.Contains(s, "已签到") ||
-		strings.Contains(s, "already") ||
-		strings.Contains(s, "checkin") ||
-		strings.Contains(s, "code=400")
-}
-
 func trunc(s string, n int) string {
 	if len(s) > n {
 		return s[:n]
-	}
-	return s
-}
-
-func short(s string) string {
-	s = strings.ReplaceAll(s, "\n", " ")
-	if len(s) > 60 {
-		return s[:60]
 	}
 	return s
 }

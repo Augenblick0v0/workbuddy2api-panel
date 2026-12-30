@@ -760,6 +760,10 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   .pq-summary { gap: 4px 12px; }
 }
 
+#accountHistory {width:min(92vw,490px);max-height:75vh;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:20px;box-shadow:var(--shadow)}
+#accountHistory::backdrop {background:rgba(0,0,0,.5)}
+#accountHistory form {display:flex;align-items:center;justify-content:space-between}
+#accountEvents {white-space:pre-wrap;line-height:2;color:var(--ink-2);font-size:13px;margin-top:12px}
 </style>
 </head>
 <body>
@@ -1262,6 +1266,16 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
                 <label class="fld"><span class="lb">保活时点（小时，逗号分隔）</span>
                   <input name="keepalive_hours" placeholder="22"></label>
               </div>
+              <div>
+                <div class="switch"><span class="lb">国际账号自动签到</span><input type="checkbox" name="global_checkin"></div>
+                <span class="hint">默认关闭。开启后仅在确认活动开放且今日未签时提交。</span>
+              </div>
+              <div>
+                <label class="fld"><span class="lb">自动保活窗口（本地时间，留空全天）</span>
+                  <input name="maintenance_window" placeholder="22:00-06:00"></label>
+                <label class="fld"><span class="lb">到期前保活（小时，0 表示每轮都刷新）</span>
+                  <input name="refresh_within_hours" type="number" min="0" max="8760" placeholder="24"></label>
+              </div>
             </div>
             <div class="hr"></div>
             <div class="grid2">
@@ -1703,6 +1717,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 
 <div id="toasts"></div>
 
+<dialog id="accountHistory" aria-labelledby="historyTitle"><form method="dialog"><strong id="historyTitle">账号操作历史 · 最近 50 条</strong><button class="xs">关闭</button></form><div id="accountEvents"></div></dialog>
 <script src="app.js"></script>
 </body>
 </html>
