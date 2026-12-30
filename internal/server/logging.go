@@ -462,7 +462,13 @@ func (t *requestTrace) event(status int) reqlog.Event {
 			if i == len(s.transfers)-1 {
 				attempt.elapsed = time.Since(attempt.started).Milliseconds()
 			}
-			e.Transfers = append(e.Transfers, reqlog.Transfer{Report: attempt.clock.Snapshot(), QueueMS: attempt.queue, ElapsedMS: attempt.elapsed})
+			r := attempt.clock.Snapshot()
+			var stream *int64
+			if r.FirstEventMS != nil {
+				ms := max(int64(0), attempt.elapsed-*r.FirstEventMS)
+				stream = &ms
+			}
+			e.Transfers = append(e.Transfers, reqlog.Transfer{Report: r, WaitMS: attempt.clock.WaitMS(), StreamMS: stream, QueueMS: attempt.queue, ElapsedMS: attempt.elapsed})
 		}
 		e.PromptTokens = s.promptTokens
 		e.CompletionTokens = s.completionTokens

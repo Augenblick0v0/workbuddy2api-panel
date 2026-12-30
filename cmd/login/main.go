@@ -25,10 +25,12 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/flowhttp"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -139,43 +141,33 @@ func accountHeaders(token, domain string) func(*http.Request) {
 	}
 }
 
-// apiEnvelope 与 main.go:429-433 一致
-type apiEnvelope struct {
-	Code int             `json:"code"`
-	Msg  string          `json:"msg"`
-	Data json.RawMessage `json:"data"`
-}
-
-// doJSON 与 oauth.go:33-66 一致：{code,msg,data} 信封，code!=0 → error
-func doJSON(client *http.Client, method, fullURL string, headers func(*http.Request), body io.Reader) (json.RawMessage, int, error) {
-	req, err := http.NewRequest(method, fullURL, body)
-	if err != nil {
-		return nil, 0, err
+func doJSON(client *http.Client, stage, method, fullURL string, headers func(*http.Request), body io.Reader) (json.RawMessage, int, error) {
+	if headers == nil {
+		headers = commonHeaders()
 	}
-	if headers != nil {
-		headers(req)
-	} else {
-		// 缺省头：桌面端身份（与 state/token/account 三处共用同一套）
-		commonHeaders()(req)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	req, err := flowhttp.New(ctx, stage, method, fullURL, body, headers)
+	if err != nil {
+		return nil, 0, fmt.Errorf("%s: invalid request", stage)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, fmt.Errorf("%s: network error", stage)
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 400 {
-		return nil, resp.StatusCode, fmt.Errorf("http_error: upstream %d", resp.StatusCode)
-	}
 	if resp.StatusCode >= 300 {
-		return nil, resp.StatusCode, fmt.Errorf("http_error: upstream redirect %d", resp.StatusCode)
+		return nil, resp.StatusCode, fmt.Errorf("%s: HTTP %d, retry-after %ds", stage, resp.StatusCode, flowhttp.RetryAfter(resp.Header.Get("Retry-After"), time.Now()))
 	}
-	var env apiEnvelope
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, resp.StatusCode, fmt.Errorf("parse failed: %w", err)
+	env, err := flowhttp.Read(resp)
+	if err != nil {
+		return nil, resp.StatusCode, fmt.Errorf("%s: invalid response", stage)
 	}
 	if env.Code != 0 {
-		return nil, resp.StatusCode, fmt.Errorf("code=%d msg=%s", env.Code, env.Msg)
+		if flowhttp.Pending(stage, env) {
+			return nil, resp.StatusCode, fmt.Errorf("waiting for login")
+		}
+		return nil, resp.StatusCode, fmt.Errorf("%s: code=%d", stage, env.Code)
 	}
 	return env.Data, resp.StatusCode, nil
 }
@@ -272,7 +264,7 @@ func validateRealmMatch(stateRealm, cliRealm string) error {
 // （可注入临时文件便于测试）。空 realm 视为缺省（调用方已归一）。
 func runURL(base, origin, realm, statePath string, client *http.Client, out io.Writer) {
 	_ = origin // 设备授权不发 Origin/Referer（保留入参以兼容既有调用/测试）
-	data, _, err := doJSON(client, http.MethodPost, base+"/v2/plugin/auth/state?platform="+platformFor(realm), noIdentityHeaders, bytes.NewReader([]byte("{}")))
+	data, _, err := doJSON(client, "state", http.MethodPost, base+"/v2/plugin/auth/state?platform="+platformFor(realm), noIdentityHeaders, bytes.NewReader([]byte("{}")))
 	if err != nil {
 		fatal("auth state failed: %v", err)
 	}
@@ -315,9 +307,9 @@ func runPoll(base, origin, realm, statePath string, client *http.Client, out io.
 	_ = origin // 设备授权不发 Origin/Referer（保留入参以兼容既有调用/测试）
 	// handlePollLogin (oauth.go:108-162)：auth/token 是权威登录状态端点，
 	// pending 时业务 code 非 0（真实 CN 形态：11217 + "login ing..."），完成时 code=0 + token bundle
-	tokRaw, status, errTok := doJSON(client, http.MethodGet, base+"/v2/plugin/auth/token?state="+ls.State, commonHeaders(), nil)
+	tokRaw, status, errTok := doJSON(client, "token", http.MethodGet, base+"/v2/plugin/auth/token?state="+url.QueryEscape(ls.State), commonHeaders(), nil)
 	if errTok != nil {
-		if status == 0 || status >= 500 {
+		if status != http.StatusOK || errTok.Error() != "waiting for login" {
 			fatal("token endpoint error: %v", errTok)
 		}
 		fatal("登录未完成（waiting for login）。请确认已在浏览器完成登录再按 y")
@@ -343,8 +335,12 @@ func runPoll(base, origin, realm, statePath string, client *http.Client, out io.
 			domain = u.Host
 		}
 	}
-	if acctRaw, _, errAcct := doJSON(client, http.MethodGet, base+"/v2/plugin/login/account?state="+ls.State, accountHeaders(tok.AccessToken, domain), nil); errAcct == nil {
-		_ = json.Unmarshal(acctRaw, &acct)
+	if acctRaw, _, errAcct := doJSON(client, "account", http.MethodGet, base+"/v2/plugin/login/account?state="+url.QueryEscape(ls.State), accountHeaders(tok.AccessToken, domain), nil); errAcct == nil {
+		if json.Unmarshal(acctRaw, &acct) != nil || acct.UID == "" {
+			fatal("account: missing account info")
+		}
+	} else {
+		fatal("account: %v", errAcct)
 	}
 	oraw, _ := json.Marshal(buildLoginOutput(tok, realm, acct))
 	fmt.Fprintln(out, string(oraw))

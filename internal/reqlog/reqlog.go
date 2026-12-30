@@ -64,8 +64,10 @@ type Config struct {
 // 仍然不写提示词、响应正文、Authorization 或其它凭证。
 type Transfer struct {
 	timings.Report
-	QueueMS   int64 `json:"schedule_ms"`
-	ElapsedMS int64 `json:"elapsed_ms"`
+	WaitMS    *int64 `json:"wait_ms"`
+	StreamMS  *int64 `json:"stream_ms"`
+	QueueMS   int64  `json:"schedule_ms"`
+	ElapsedMS int64  `json:"elapsed_ms"`
 }
 type Event struct {
 	InputBytes int        `json:"input_bytes,omitempty"`

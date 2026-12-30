@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/workgroup"
 	"io"
 	"log"
 	"net/http"
@@ -705,10 +706,11 @@ type apiEnvelope struct {
 
 // Client 上游 HTTP 客户端。Base 字段可覆盖便于测试。
 type Client struct {
-	HTTP       *http.Client
-	PublicHTTP *http.Client
-	Egress     *egress.Manager
-	fixedRoute *egress.RouteHandle
+	refreshGroup workgroup.Group[maintenanceKey, struct{}]
+	HTTP         *http.Client
+	PublicHTTP   *http.Client
+	Egress       *egress.Manager
+	fixedRoute   *egress.RouteHandle
 
 	// ChatHTTP 聊天 SSE 专用 client：无总时长上限（Timeout=0），首字节由
 	// Transport.ResponseHeaderTimeout 约束，流中空闲由 IdleTimeout 约束。
@@ -1025,7 +1027,8 @@ func (c *Client) doJSON(req *http.Request, a *auth.Auth) (json.RawMessage, error
 	}
 	if resp.StatusCode >= 400 {
 		kind := Classify(resp.StatusCode, string(raw))
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		wait, _ := ParseRetryAfter(resp.Header)
+		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200), RetryAfter: wait}
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
@@ -1064,12 +1067,57 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 	return c.RefreshTokenContext(context.Background(), a)
 }
 
-func (c *Client) RefreshTokenContext(parent context.Context, a *auth.Auth) (retErr error) {
+func (c *Client) RefreshTokenContext(parent context.Context, a *auth.Auth) error {
+	key := c.maintenanceKey(a)
+	_, err := c.refreshGroup.Do(parent, key, func(ctx context.Context) (struct{}, error) {
+		release, err := a.BeginMaintenance(ctx)
+		if err != nil {
+			return struct{}{}, err
+		}
+		defer release()
+		route := c
+		if c.Egress != nil && c.fixedRoute == nil {
+			h, err := c.Egress.ResolveAccount(a.UID)
+			if err != nil {
+				return struct{}{}, err
+			}
+			defer h.Release()
+			route = c.ForRoute(h)
+		}
+		return struct{}{}, route.refreshOnce(ctx, a, key)
+	})
+	return err
+}
+
+type maintenanceKey struct {
+	account            *auth.Auth
+	epoch              uint64
+	realm, route, slot string
+	generation         uint64
+}
+
+func (c *Client) maintenanceKey(a *auth.Auth) maintenanceKey {
+	epoch, _ := a.Revision()
+	k := maintenanceKey{account: a, epoch: epoch, realm: a.Realm()}
+	if h := c.fixedRoute; h != nil {
+		k.route, k.slot, k.generation = h.RouteKey, h.SlotID, h.Generation
+	} else if c.Egress != nil {
+		s := c.Egress.Status(a.UID)
+		k.route, k.slot, k.generation = s.RouteKey, s.SlotID, s.Generation
+	}
+	return k
+}
+func (c *Client) refreshOnce(parent context.Context, a *auth.Auth, key maintenanceKey) (retErr error) {
 	// 第 1 段（锁内）：读快照。
 	a.Lock()
 	rtSnapshot := a.RefreshToken
 	atBefore := a.AccessToken
 	epoch := a.CredentialEpoch
+	if epoch != key.epoch {
+		a.Unlock()
+		return nil
+	}
+	hdrSnapshot := auth.Auth{AccessToken: a.AccessToken, RefreshToken: rtSnapshot, ExpiresAt: a.ExpiresAt, Domain: a.Domain, UID: a.UID, EnterpriseID: a.EnterpriseID, Nickname: a.Nickname, DeviceToken: a.DeviceToken}
 	a.Unlock()
 	// An old-token request may fail after OAuth installed new credentials. Its
 	// stale session-dead or transport error must not disable the revived account.
@@ -1077,12 +1125,15 @@ func (c *Client) RefreshTokenContext(parent context.Context, a *auth.Auth) (retE
 	defer func() {
 		if retErr != nil {
 			a.Lock()
-			if a.CredentialEpoch != epoch {
+			if a.CredentialEpoch != epoch || a.RefreshToken != rtSnapshot || a.AccessToken != atBefore {
 				retErr = nil
 			}
 			a.Unlock()
 		}
 	}()
+	if key != c.maintenanceKey(a) {
+		return fmt.Errorf("refresh binding changed")
+	}
 	if strings.TrimSpace(rtSnapshot) == "" {
 		return fmt.Errorf("no refreshToken")
 	}
@@ -1094,20 +1145,6 @@ func (c *Client) RefreshTokenContext(parent context.Context, a *auth.Auth) (retE
 	if err != nil {
 		return err
 	}
-	// RefreshHeaders 读取 a 的字段（domain/uid 等）注入请求头——需在锁内取快照值，
-	// 用一个显式逐字段拷贝的临时 auth 构造头（不拷贝 sync.Mutex，避免 vet copies-lock）。
-	a.Lock()
-	hdrSnapshot := auth.Auth{
-		AccessToken:  a.AccessToken,
-		RefreshToken: rtSnapshot,
-		ExpiresAt:    a.ExpiresAt,
-		Domain:       a.Domain,
-		UID:          a.UID,
-		EnterpriseID: a.EnterpriseID,
-		Nickname:     a.Nickname,
-		DeviceToken:  a.DeviceToken,
-	}
-	a.Unlock()
 	c.RefreshHeaders(req, &hdrSnapshot)
 
 	// 网络 I/O（锁外，30s 上限）。
@@ -1128,16 +1165,11 @@ func (c *Client) RefreshTokenContext(parent context.Context, a *auth.Auth) (retE
 	// 第 2 段（锁内）：校验快照一致后写回。
 	a.Lock()
 	defer a.Unlock()
-	// 写回守卫是 AND 语义：锁外期间另一刷新已完成 → 两 token 必同时变化（实测 R-D：
-	// refresh 响应 accessToken/refreshToken 总是一起 rotate，写回也同时写两个），AND
-	// 即「并发刷新已完成」判据；AND 与 OR 在真实形态下等价。唯 OR 会额外放弃的
-	// 「只有单 token 变化」（如手工只改 auth 文件一个字段）不构成放弃条件——本次
-	// 结果覆盖手工编辑。
-	if a.CredentialEpoch != epoch || (a.AccessToken != atBefore && a.RefreshToken != rtSnapshot) {
-		// 锁外期间另一 goroutine 已完成刷新：新 token 已生效，本次结果不必再写
-		// （实测 R-E：服务端无 rotation 撤销，并发双刷新拿到的两个新 token 都有效，
-		// 后写覆盖先写二者等价可用；提前返回避免无意义覆盖与 ExpiresAt 抖动）。
+	if a.CredentialEpoch != epoch || a.AccessToken != atBefore || a.RefreshToken != rtSnapshot {
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	a.AccessToken = tok.AccessToken
 	if tok.RefreshToken != "" {
@@ -1152,7 +1184,7 @@ func (c *Client) RefreshTokenContext(parent context.Context, a *auth.Auth) (retE
 	// 实测 JWT exp-iat 与 expiresIn 严格自洽（R-F），超量级值只会是上游脏数据，
 	// 照写会把 ExpiresAt 推到荒谬未来 → NeedsRefresh 永假 → token 永不刷新
 	// 反而真过期失效。
-	if tok.ExpiresIn > 0 && time.Duration(tok.ExpiresIn)*time.Second < refreshTokenExpiresInMax {
+	if tok.ExpiresIn > 0 && tok.ExpiresIn < int64(refreshTokenExpiresInMax/time.Second) {
 		a.ExpiresAt = time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
 	}
 	return nil

@@ -66,7 +66,15 @@ func (c *Client) outboundBody(ctx context.Context, a *auth.Auth, body []byte, me
 	return prepared, compressed
 }
 func decodeChatResponse(resp *http.Response) error {
-	if resp.Uncompressed || resp.Header.Get("Content-Encoding") == "" {
+	if resp.Uncompressed {
+		limited, err := bodycodec.Decode(resp.Body, "identity", 256<<20)
+		if err != nil {
+			return err
+		}
+		resp.Body = limited
+		return nil
+	}
+	if resp.Header.Get("Content-Encoding") == "" {
 		return nil
 	}
 	decoded, err := bodycodec.Decode(resp.Body, resp.Header.Get("Content-Encoding"), 256<<20)

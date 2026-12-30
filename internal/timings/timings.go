@@ -97,6 +97,15 @@ func elapsedMS(from, to time.Time) *int64 {
 	return value(max(to.Sub(from).Milliseconds(), 0))
 }
 
+// WaitMS is only known after a complete upload and the first response byte.
+func (a *Attempt) WaitMS() *int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.writeOK || a.firstByte.Before(a.wrote) {
+		return nil
+	}
+	return elapsedMS(a.wrote, a.firstByte)
+}
 func (a *Attempt) Snapshot() Report {
 	a.mu.Lock()
 	defer a.mu.Unlock()

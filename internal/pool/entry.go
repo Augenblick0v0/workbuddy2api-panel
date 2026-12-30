@@ -62,10 +62,13 @@ type TokenUsageDelta struct {
 
 // Status 单个账号对外暴露的状态（脱敏）。
 type Status struct {
-	UID          string `json:"uid"`
-	Nickname     string `json:"nickname,omitempty"`
-	Credits      int64  `json:"credits"`
-	CreditsTotal int64  `json:"credits_total,omitempty"` // 积分总额度（各套餐聚合）；0 = 未知（旧 state/查询失败）
+	Health        string `json:"health"`
+	HealthLabel   string `json:"health_label"`
+	InFlightLimit int    `json:"in_flight_limit"`
+	UID           string `json:"uid"`
+	Nickname      string `json:"nickname,omitempty"`
+	Credits       int64  `json:"credits"`
+	CreditsTotal  int64  `json:"credits_total,omitempty"` // 积分总额度（各套餐聚合）；0 = 未知（旧 state/查询失败）
 	// CreditsExpiring / CreditsEarliestExpiry / CreditsEarliestRemaining 描述当前积分中
 	// 的到期压力。CreditsExpiring 是配置窗口内的剩余积分；后两者是全部未来到期批次中
 	// 最早的一批及其剩余量，供 WorkDaddy 同口径的“最早到期优先”路由使用。
@@ -182,6 +185,7 @@ type modelCostEntry struct {
 	Samples   int
 }
 type entry struct {
+	networkUntil time.Time
 	a            *auth.Auth
 	credits      int64
 	creditsTotal int64 // 积分总额度（UserResource 聚合；0 = 未知）

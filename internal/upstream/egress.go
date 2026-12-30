@@ -50,6 +50,7 @@ func (c *Client) ForRoute(h *egress.RouteHandle) *Client {
 		ChatBaseGlobal: c.ChatBaseGlobal, BillingBaseGlobal: c.BillingBaseGlobal,
 		GlobalEnabled: c.GlobalEnabled,
 	}
+	n.compression.Store(c.compression.Load())
 	n.SanitizeFingerprints.Store(c.SanitizeFingerprints.Load())
 	n.AccountDeviceTokenOnly.Store(c.AccountDeviceTokenOnly.Load())
 	return n

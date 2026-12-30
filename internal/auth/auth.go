@@ -3,6 +3,7 @@
 package auth
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,7 +22,10 @@ import (
 // Auth 是归一化后的账号凭证（来源可以是插件 OAuth 嵌套形或手写扁平形）。
 type Auth struct {
 	// mu 串行化 RefreshToken 写与 SaveAtomic 读，防止并发写回半更新 token。
-	mu sync.Mutex
+	mu              sync.Mutex
+	maintenanceOnce sync.Once
+	maintenance     chan struct{}
+	balanceRevision uint64
 
 	// CredentialEpoch changes only on an explicit OAuth replacement. Refresh
 	// snapshots compare it under mu, so a pre-login response never overwrites
@@ -48,6 +52,33 @@ type Auth struct {
 	// 手写扁平形 auth 文件可直接写 "device_token": "..."；插件 OAuth 嵌套形
 	// 顶层 device_token 也会被解析（与桌面端共用状态文件的部署方式）。
 	DeviceToken string
+}
+
+// BeginMaintenance serializes conflicting account writes without holding the
+// credential lock during I/O. Login replacement can always supersede a task.
+func (a *Auth) BeginMaintenance(ctx context.Context) (func(), error) {
+	a.maintenanceOnce.Do(func() { a.maintenance = make(chan struct{}, 1) })
+	select {
+	case a.maintenance <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-a.maintenance
+			return nil, err
+		}
+		return func() { <-a.maintenance }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+func (a *Auth) Revision() (uint64, uint64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.CredentialEpoch, a.balanceRevision
+}
+func (a *Auth) InvalidateBalance() { a.mu.Lock(); a.balanceRevision++; a.mu.Unlock() }
+func (a *Auth) ExpiredAt(now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ExpiresAt > 0 && a.ExpiresAt <= now.Unix()
 }
 
 // Lock 供同进程内其他包（upstream.RefreshToken）在改写 Auth 字段期间加锁。
@@ -383,6 +414,7 @@ func (a *Auth) ReplaceCredentials(candidate *Auth) error {
 	a.Domain = candidate.Domain
 	a.realm = candidate.realm
 	a.CredentialEpoch++
+	a.balanceRevision++
 	return nil
 }
 

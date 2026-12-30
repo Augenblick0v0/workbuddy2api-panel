@@ -3,6 +3,7 @@
 package pool
 
 import (
+	"github.com/linguo2625469/workbuddy2api-panel/internal/healthview"
 	"log"
 	"sort"
 	"strings"
@@ -148,6 +149,15 @@ func (p *Pool) ReenableIfCredits(uid string, remain, total int64) {
 	}
 }
 
+// NoteNetwork marks connectivity separately from account and model failures.
+func (p *Pool) NoteNetwork(uid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.byUID[uid]; e != nil {
+		e.networkUntil = time.Now().Add(time.Minute)
+	}
+}
+
 // NoteError 记录一次错误：喂入唯一的连续失败计数器 fails + 累计错误 errTotal。
 // 达到 breakerThreshold 触发熔断（指数退避），连续失败语义整体并入熔断器（不再有独立的 err 冷却）。
 func (p *Pool) NoteError(uid string) {
@@ -174,6 +184,7 @@ func (p *Pool) NoteSuccess(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
+		e.networkUntil = time.Time{}
 		e.successCount++
 		e.lastSuccess = time.Now()
 		e.fails = 0
@@ -588,6 +599,10 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 			st.CoolKind = e.coolKind.String()
 		}
 	}
+	st.InFlightLimit = p.inFlightLimit(e)
+	reason := strings.ToLower(st.Reason)
+	st.Health = healthview.Classify(healthview.Input{Paused: st.Paused, Disabled: st.Disabled, Reauth: strings.Contains(reason, "session dead") || strings.Contains(reason, "re-login"), Expired: e.a.ExpiredAt(now), LowBalance: (st.CoolKind == "hard_credit" && !strings.Contains(reason, "restricted")) || (st.CreditsTotal > 0 && st.Credits == 0), Cooling: st.Cooling, Limited: len(st.RateLimitedModels) > 0, Network: now.Before(e.networkUntil), Upstream: st.LastErrTime.After(st.LastSuccessTime) && now.Sub(st.LastErrTime) < time.Minute, InFlight: st.InFlight, Limit: st.InFlightLimit})
+	st.HealthLabel = healthview.Label(st.Health)
 	return st
 }
 

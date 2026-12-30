@@ -1065,6 +1065,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				if stopEgress(w, err) {
+					h.cfg.Pool.NoteNetwork(acct.UID)
 					releaseHeld()
 					st.status = egress.HTTPStatus(err)
 					return
@@ -1072,6 +1073,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				var ue *upstream.Error
 				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
 					h.cfg.Pool.Disable(acct.UID, "refresh session dead")
+				} else if ue == nil {
+					h.cfg.Pool.NoteNetwork(acct.UID)
+				} else if ue.RetryAfter > 0 {
+					h.cfg.Pool.Cooldown(acct.UID, pool.CoolSoft, ue.RetryAfter, "refresh retry-after")
 				} else {
 					h.cfg.Pool.NoteError(acct.UID)
 				}
@@ -1198,6 +1203,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			status = uerr.Status
 		}
 		if uerr == nil && terr != nil {
+			if r.Context().Err() == nil {
+				h.cfg.Pool.NoteNetwork(acct.UID)
+			}
 			if stopEgress(w, terr) {
 				releaseHeld()
 				st.status = egress.HTTPStatus(terr)

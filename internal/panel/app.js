@@ -463,7 +463,9 @@ function renderAccounts(list) {
       const kind = bl > Math.max(s.cool_remaining_sec || 0, dg > 0 ? dg : 0) ? '熔断'
         : (dg > (s.cool_remaining_sec || 0) ? '连败降权' : (s.cool_kind === 'hard_credit' ? '积分冷却' : '限流冷却'));
       tag = '<span class="tag warn">' + kind + ' · ' + dur(cool) + '</span>';
-    } else tag = '<span class="tag ok">可用</span>' + (s.in_flight ? '' : '');
+    } else if (['network','upstream','expired','low_balance','full','reauth'].includes(s.health)) tag = '<span class="tag warn">' + esc(s.health_label) + '</span>';
+    else tag = '<span class="tag ok">可用</span>';
+    const health = s.health_label ? '<div class="hint">' + (s.health === 'model_limited' || s.health === 'reauth' ? esc(s.health_label) + ' · ' : '') + '并发 ' + Number(s.in_flight || 0) + '/' + (s.in_flight_limit || '∞') + '</div>' : '';
     const note = s.reason ? '<div class="hint" style="font-size:11.5px;color:var(--ink-3);margin-top:3px">' + esc(s.reason) + '</div>' : '';
     const rateLimits = rateLimitRowsHtml(s.rate_limited_models, Date.now());
     const short = s.uid.length > 16 ? s.uid.slice(0, 16) + '…' : s.uid;
@@ -501,7 +503,7 @@ function renderAccounts(list) {
     return '<tr class="' + cls + '" title="uid: ' + esc(s.uid) + '">' +
       '<td class="mark" aria-hidden="true"><i></i></td>' +
       '<td class="who"><div class="nm">' + (s.nickname ? esc(s.nickname) : '<span style="color:var(--ink-3)">未命名</span>') + (s.realm === 'global' ? ' <span class="realm-tag">国际版</span>' : '') + (s.enterprise ? ' <span class="realm-tag">企业版</span>' : '') + '</div><div class="id">' + esc(short) + '</div>' + accountRouteHTML(s.uid) + '</td>' +
-      '<td>' + tag + note + rateLimits + '</td>' +
+      '<td>' + tag + health + note + rateLimits + '</td>' +
       '<td class="cred" title="' + esc(credTip) + '"><div class="n">' + cred + '</div><div class="bar"><i style="width:' + pct + '%"></i></div>' +
         (exp ? '<div class="exp" title="' + esc('最早到期批次 ' + fmtLocalDateTime(exp.ms) + '，该批剩余 ' + exp.remaining + ' 积分；已过期或剩余为空的批次不显示') + '">' + esc(accEarliestText(exp)) + '</div>' : '') +
       '</td>' +
@@ -1045,8 +1047,8 @@ function transferText(e) {
     if (ok) { sent += a.wire_bytes; saved += a.saved_bytes || 0; complete++; }
     const gain = ok && a.raw_bytes > 0 ? ' (节省 ' + (100 * (a.saved_bytes || 0) / a.raw_bytes).toFixed(1) + '%)' : '';
     return '#' + (i+1) + ' 调度 ' + ms(a.schedule_ms) + ' · 连接 ' + (a.reused ? '复用' : ms(a.connect_ms)) +
-      ' · 压缩 ' + ms(a.compression_ms) + ' · 上传 ' + ms(a.upload_ms) + ' · 首字节 ' + ms(a.first_byte_ms) +
-      ' · 首事件 ' + ms(a.first_event_ms) + ' · 总计 ' + ms(a.elapsed_ms) + ' · 正文 ' + (a.raw_bytes ?? '—') + ' → ' + (ok ? a.wire_bytes : '未知') + ' B' + gain;
+      ' · 压缩 ' + ms(a.compression_ms) + ' · 上传 ' + ms(a.upload_ms) + ' · 上游等待 ' + ms(a.wait_ms) + ' · 首字节 ' + ms(a.first_byte_ms) +
+      ' · 首事件 ' + ms(a.first_event_ms) + ' · 流式传输 ' + ms(a.stream_ms) + ' · 总计 ' + ms(a.elapsed_ms) + ' · 正文 ' + (a.raw_bytes ?? '—') + ' → ' + (ok ? a.wire_bytes : '未知') + ' B' + gain;
   });
   return ['入口 ' + (e.input_bytes ?? '—') + ' B', ...parts, complete ? '完整上传合计 ' + sent + ' B，节省 ' + saved + ' B' : '上传量未知'].join(' | ');
 }

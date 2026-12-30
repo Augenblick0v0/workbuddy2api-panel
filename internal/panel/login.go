@@ -7,7 +7,7 @@
 //	  （pool.Add + Revive），并顺带签到 + 余额刷新 —— 免重启加载新账号。
 //
 // 无 PKCE（workbuddy 设备流由服务端签发 state）。请求身份对齐官方桌面端
-//（User-Agent: WorkBuddy/<app>、state 端点 platform=workbuddy|workbuddy-ai、
+// （User-Agent: WorkBuddy/<app>、state 端点 platform=workbuddy|workbuddy-ai、
 // X-No-* 声明、authUrl 带 version+loginSessionId），三端点只发
 // Content-Type/Accept/User-Agent —— 与可用参照实现（magpie 的
 // opencode-workbuddy-auth 插件）逐头一致。
@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/flowhttp"
 	"io"
 	"log"
 	"math"
@@ -104,7 +105,7 @@ func commonHeaders(req *http.Request) {
 }
 
 // loginNoIdentityHeaders 是 state 阶段的三段式「别替我注入身份」声明
-//（官方桌面端与 magpie 同款）：拿 state 时还没有账号，带上身份头只会让上游
+// （官方桌面端与 magpie 同款）：拿 state 时还没有账号，带上身份头只会让上游
 // 按别的产品线派活。
 var loginNoIdentityHeaders = map[string]string{
 	"X-No-Authorization":   "true",
@@ -167,13 +168,6 @@ func validUID(uid string) bool {
 	return true
 }
 
-// apiEnvelope 与 upstream 同形：{code,msg,data}，code!=0 视为业务错误。
-type apiEnvelope struct {
-	Code int             `json:"code"`
-	Msg  string          `json:"msg"`
-	Data json.RawMessage `json:"data"`
-}
-
 // loginUpstreamError intentionally does not expose upstream messages or state URLs.
 type loginUpstreamError struct {
 	status, code int
@@ -190,58 +184,9 @@ const (
 	loginStageAccount = "account"
 	loginMaxTransient = 5
 	loginMaxRetryWait = 60
-
-	// 上游「登录还没完成」的业务码（证据：magpie 的 poll() 重试码表）。
-	// token 阶段 11217、account 阶段 12151，官方的 msg 是 "login ing..." 之类
-	// 不稳定文案，判定必须以业务码为准。
-	loginPendingCodeToken   = 11217
-	loginPendingCodeAccount = 12151
 )
 
-// loginPending 判断一次业务错误是不是「用户还没在浏览器里完成授权」。
-//
-// 线上真实响应是 HTTP 200 + {"code":11217,"msg":"login ing..."}（未登录时每
-// 3s 都这么回）。旧实现用 msg 白名单匹配（"login ing" 等，不带省略号），真实
-// 文案带三个点 → 不匹配 → 被归成 category=business → 前端 app.js 把它翻成
-// 「上游拒绝授权」。于是用户刚点登录、甚至还没看清授权页，面板就报失败。
-//
-// 现在按码判定（与 magpie 一致），msg 只作为老响应形态的兜底。
-func loginPending(stage string, env apiEnvelope) bool {
-	switch stage {
-	case loginStageToken:
-		if env.Code == loginPendingCodeToken {
-			return true
-		}
-	case loginStageAccount:
-		if env.Code == loginPendingCodeAccount {
-			return true
-		}
-		return false
-	}
-	// 兼容历史形态：token 阶段的既有「还没登录」文案（含曾经的自述式 msg）
-	// 即使码不是 11217 也只算等待 —— 这些文案本来就只出现在 token 阶段。
-	switch strings.ToLower(strings.TrimSpace(env.Msg)) {
-	case "11217:login ing...":
-		// 自带码的旧响应形态：文案与码必须同时对上，避免 999 之类借文案变等待。
-		return stage == loginStageToken && env.Code == loginPendingCodeToken
-	case "login ing", "login ing...", "pending", "waiting for login", "login pending":
-		return stage == loginStageToken
-	}
-	return false
-}
-
-func loginRetryAfter(raw string, now time.Time) int {
-	if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil {
-		if n > 0 {
-			return n
-		}
-		return 0
-	}
-	if at, err := http.ParseTime(raw); err == nil && at.After(now) {
-		return int(math.Ceil(at.Sub(now).Seconds()))
-	}
-	return 0
-}
+func loginRetryAfter(raw string, now time.Time) int { return flowhttp.RetryAfter(raw, now) }
 
 func loginDiagnostic(e *loginUpstreamError) map[string]any {
 	// These fields are enums/integers under our control. Never include err.Error(),
@@ -278,11 +223,10 @@ func (p *Panel) loginEP(realm string) (string, string, string, string) {
 }
 
 func (p *Panel) loginJSON(ctx context.Context, h *egress.RouteHandle, method, fullURL, bearer string, extra map[string]string, body io.Reader, stage string) (json.RawMessage, error) {
-	req, err := http.NewRequestWithContext(ctx, method, fullURL, body)
+	req, err := flowhttp.New(ctx, stage, method, fullURL, body, commonHeaders)
 	if err != nil {
 		return nil, &loginUpstreamError{stage: stage, category: "request"}
 	}
-	commonHeaders(req)
 	for k, v := range extra {
 		req.Header.Set(k, v)
 	}
@@ -326,16 +270,12 @@ func (p *Panel) loginJSON(ctx context.Context, h *egress.RouteHandle, method, fu
 		}
 		return nil, &loginUpstreamError{stage: stage, category: "http", status: resp.StatusCode, transient: transient, retryAfter: retryAfter}
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
-	if err != nil || len(raw) > 1<<20 {
-		return nil, &loginUpstreamError{stage: stage, category: "response", status: resp.StatusCode, transient: err != nil}
-	}
-	var env apiEnvelope
-	if json.Unmarshal(raw, &env) != nil {
-		return nil, &loginUpstreamError{stage: stage, category: "response", status: resp.StatusCode}
+	env, err := flowhttp.Read(resp)
+	if err != nil {
+		return nil, &loginUpstreamError{stage: stage, category: "response", status: resp.StatusCode, transient: errors.Is(err, io.ErrUnexpectedEOF)}
 	}
 	if env.Code != 0 {
-		return nil, &loginUpstreamError{stage: stage, category: "business", status: resp.StatusCode, code: env.Code, pending: loginPending(stage, env)}
+		return nil, &loginUpstreamError{stage: stage, category: "business", status: resp.StatusCode, code: env.Code, pending: flowhttp.Pending(stage, env)}
 	}
 	return env.Data, nil
 }
