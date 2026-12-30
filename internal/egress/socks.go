@@ -22,8 +22,10 @@ func socksConnect(ctx context.Context, network, target string, slot Slot, dial f
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	deadline, _ := ctx.Deadline()
 	failure := func(code, reason string) error {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		// The socket deadline can fire before the context timer is scheduled.
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || (ctx.Err() == nil && !time.Now().Before(deadline)) {
 			code, reason = "proxy_timeout", "deadline"
 		}
 		return &EgressError{Code: code, SlotID: slot.ID, Generation: slot.TransportGeneration, Stage: "socks_handshake", Reason: reason}
@@ -45,7 +47,6 @@ func socksConnect(ctx context.Context, network, target string, slot Slot, dial f
 			c.Close()
 		}
 	}()
-	deadline, _ := ctx.Deadline()
 	c.SetDeadline(deadline)
 	write := func(b []byte) bool {
 		for len(b) > 0 {
