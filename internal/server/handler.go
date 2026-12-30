@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/bodymemo"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/timings"
 	"io"
 	"log"
 	"net"
@@ -599,6 +601,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
 	st := newChatStat(time.Now(), body, peek.Stream)
+	st.inputBytes = len(body)
+	var memo bodymemo.Memo
+	defer memo.Reset()
 	if tr := requestTraceFrom(r); tr != nil {
 		tr.stat = st
 		st.requestID = tr.id
@@ -905,6 +910,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return false
 	}
 	for i := 0; i < h.cfg.MaxRotate && chatAttempts < policy.MaxChatAttempts; i++ {
+		queueStart := time.Now()
+		if n := len(st.transfers); n > 0 && st.transfers[n-1].elapsed == 0 {
+			last := &st.transfers[n-1]
+			last.elapsed = queueStart.Sub(last.started).Milliseconds()
+		}
 		permit.release(false)
 		permit = nil
 		budget.resume()
@@ -1090,7 +1100,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			log.Printf("[server] proxy routing bytes=%d image=%t high_required=%t high_selected=%t", class.Bytes, class.HasImage, class.RequireHigh, h.cfg.Upstream.Egress.HighSpeed(acct.UID))
 		}
 		chatAttempts++
-		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(trace.Context(sendCtx), acct, body, clientIP, chatMeta)
+		clock := timings.New(attemptStarted)
+		st.transfers = append(st.transfers, transferTrace{clock: clock, started: attemptStarted, queue: attemptStarted.Sub(queueStart).Milliseconds()})
+		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(upstream.WithTransfer(trace.Context(sendCtx), &memo, clock), acct, body, clientIP, chatMeta)
 		// 只在收到新响应时更新；无响应的重试保留上次真实状态和安全码。
 		if status != 0 {
 			st.upstreamStatus, st.upstreamCode = status, ""
@@ -1109,13 +1121,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				terr = ue
 			} else {
 				if upstream.AcceptedChatEvent(prefix) {
+					clock.FirstEvent()
 					budget.accept()
 				}
 				rc = &upstream.PrefixedReadCloser{Prefix: bytes.NewReader(prefix), Rest: rc}
-				if budget != nil {
-					currentPermit := permit
-					rc = upstream.ObserveAcceptedChatEvent(rc, func() { budget.accept(); currentPermit.release(true) })
-				}
+				currentPermit := permit
+				rc = upstream.ObserveAcceptedChatEvent(rc, func() {
+					clock.FirstEvent()
+					if budget != nil {
+						budget.accept()
+						currentPermit.release(true)
+					}
+				})
 			}
 		}
 		var busyResponse *upstream.Error

@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/timings"
 	"os"
 	"path/filepath"
 	"sort"
@@ -61,15 +62,22 @@ type Config struct {
 // 二者由 server 侧按 logging.request_client_info 开关决定是否填充（关掉即保持空串，
 // 归档里不会出现来源字段）——来源信息比 token 计数敏感，运营可自行决定是否落盘。
 // 仍然不写提示词、响应正文、Authorization 或其它凭证。
+type Transfer struct {
+	timings.Report
+	QueueMS   int64 `json:"schedule_ms"`
+	ElapsedMS int64 `json:"elapsed_ms"`
+}
 type Event struct {
-	Time      time.Time `json:"time"`
-	RequestID string    `json:"request_id"`
-	Path      string    `json:"path"`
-	Account   string    `json:"account,omitempty"`
-	Model     string    `json:"model,omitempty"`
-	Status    int       `json:"status"`
-	OK        bool      `json:"ok"`
-	Outcome   string    `json:"outcome"`
+	InputBytes int        `json:"input_bytes,omitempty"`
+	Transfers  []Transfer `json:"transfers,omitempty"`
+	Time       time.Time  `json:"time"`
+	RequestID  string     `json:"request_id"`
+	Path       string     `json:"path"`
+	Account    string     `json:"account,omitempty"`
+	Model      string     `json:"model,omitempty"`
+	Status     int        `json:"status"`
+	OK         bool       `json:"ok"`
+	Outcome    string     `json:"outcome"`
 	// 最近一次实际收到的上游 HTTP 响应。SSE 报错时仍是 200。
 	// 仅保存白名单业务码或固定分类，不保存上游消息、帧或请求内容。
 	UpstreamStatus   int     `json:"upstream_status,omitempty"`

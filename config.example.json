@@ -73,6 +73,9 @@
     "passthrough_ip": false
   },
   "features": {
+    "chat_gzip": false,
+    "gzip_min_bytes": 1024,
+    "gzip_savings_pct": 10,
     "sanitize_blacklist_fingerprints": true
   },
   "prompt": {

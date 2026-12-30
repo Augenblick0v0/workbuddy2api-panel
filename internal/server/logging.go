@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/timings"
 	"io"
 	"log"
 	"net"
@@ -46,7 +47,15 @@ var chatLogOut io.Writer = os.Stdout
 func SetChatLogOutput(w io.Writer) { chatLogOut = w }
 
 // chatStat 单个 chat 请求的日志统计；handler 挂 defer，请求出口后落一行。
+type transferTrace struct {
+	clock   *timings.Attempt
+	started time.Time
+	queue   int64
+	elapsed int64
+}
 type chatStat struct {
+	inputBytes       int
+	transfers        []transferTrace
 	start            time.Time
 	model            string
 	mode             string // "stream" | "sync"
@@ -448,6 +457,13 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		e.GatewayReason = s.gatewayReason
 		e.TTFBMs = s.ttfb.Milliseconds()
 		e.Attempts = s.attempts
+		e.InputBytes = s.inputBytes
+		for i, attempt := range s.transfers {
+			if i == len(s.transfers)-1 {
+				attempt.elapsed = time.Since(attempt.started).Milliseconds()
+			}
+			e.Transfers = append(e.Transfers, reqlog.Transfer{Report: attempt.clock.Snapshot(), QueueMS: attempt.queue, ElapsedMS: attempt.elapsed})
+		}
 		e.PromptTokens = s.promptTokens
 		e.CompletionTokens = s.completionTokens
 		e.TotalTokens = s.totalTokens

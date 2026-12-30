@@ -740,6 +740,8 @@ type Client struct {
 	// SanitizeFingerprints 出站请求体黑名单指纹脱敏开关（默认 true；false 完全还原）。
 	// 面板保存配置热改 + chat 热路径并发读写，用 atomic.Bool 消除数据竞争。
 	SanitizeFingerprints atomic.Bool
+	compression          atomic.Pointer[chatCompression]
+	effortRevision       atomic.Uint64
 
 	// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于默认三段式）。
 	// 空 = 默认官方形态（按账号 realm 取身份矩阵 protocol_profile.go）：
@@ -925,6 +927,9 @@ func (c *Client) prepareBody(body []byte, realm, uid, conversationID string) []b
 // =long（官方 resolveCacheRetention 默认），重排 JSON.stringify 紧凑形态后 gzip
 // （productFeatures.RequestBodyGzip）。解析失败时保持原样（不因变换失败拦请求）。
 func cliChatBody(body []byte) []byte {
+	return gzipCLI(cliJSON(body))
+}
+func cliJSON(body []byte) []byte {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(body, &obj); err == nil && obj != nil {
 		delete(obj, "metadata")
@@ -937,6 +942,9 @@ func cliChatBody(body []byte) []byte {
 			body = remarshal
 		}
 	}
+	return body
+}
+func gzipCLI(body []byte) []byte {
 	var buf bytes.Buffer
 	gw := gzip.NewWriter(&buf)
 	_, _ = gw.Write(body)
@@ -1181,16 +1189,7 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	prepared := c.prepareBody(body, a.Realm(), a.UID, meta.ConversationID)
-	if c.globalOn(a) {
-		prepared = ensureConsoleSystem(prepared)
-	}
-	// cli 身份的请求体形态（官方 CLI：gzip + cache_retention=long + 剔除
-	// Responses API/客户端自定义字段，见 identity_select.go）。Content-Encoding
-	// 在 ChatHeaders 里按同一 profile 补（headers 与 body 变换同源，不各判一次）。
-	if p := c.chatIdentityProfileFor(a); p.BodyGzip {
-		prepared = cliChatBody(prepared)
-	}
+	prepared, compressed := c.outboundBody(ctx, a, body, meta)
 	// reqCtx 的 cancel 在每个出口显式调用（Do 失败 / ≥400 / 成功分支移交 monitorBody），
 	// 循环本身各分支必 return——无循环尾兜底代码（此前外层 var cancel 从未赋值 +
 	// 尾部不可达 cancel() 是潜伏 nil-panic，已删；chatPaths 恒非空由构造保证）。
@@ -1201,6 +1200,9 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			return nil, 0, nil, err
 		}
 		c.ChatHeaders(req, a, clientIP, meta)
+		if compressed {
+			req.Header.Set("Content-Encoding", "gzip")
+		}
 		// 从调用方 ctx 派生：保留取消传播（父 ctx 取消 → 本 ctx 取消），
 		// 同时 monitorBody.Close 仍能独立 cancel 本分支（空闲掐流）。
 		reqCtx, cancel := context.WithCancel(ctx)
@@ -1213,6 +1215,10 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			// 留在空闲池里，下一个请求会继续捡到它——仅靠 IdleConnTimeout 等过期
 			// 不够，主动清池才断根。
 			roundTripCloseIdle(c.chatHTTP().Transport)
+			return nil, 0, nil, err
+		}
+		if err := decodeChatResponse(resp); err != nil {
+			cancel()
 			return nil, 0, nil, err
 		}
 		if resp.StatusCode >= 400 {
@@ -1726,6 +1732,7 @@ func applyModelPromotions(out map[string]ModelInfo, promos []v3ModelPromotion) {
 func (c *Client) storeEfforts(realm string, efforts map[string][]string, defs map[string]string) {
 	c.effortsMu.Lock()
 	defer c.effortsMu.Unlock()
+	c.effortRevision.Add(1)
 	if c.efforts == nil {
 		c.efforts = make(map[string]map[string][]string)
 	}

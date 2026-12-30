@@ -1,0 +1,163 @@
+[
+  {
+    "name": "empty",
+    "events": [],
+    "want": {}
+  },
+  {
+    "name": "fresh connection",
+    "events": [
+      {"kind": "plan", "raw": 8192, "wire": 3112, "compression_us": 2567},
+      {"kind": "get", "at_us": 2700},
+      {"kind": "got", "at_us": 6500},
+      {"kind": "write", "at_us": 11400},
+      {"kind": "byte", "at_us": 23456},
+      {"kind": "event", "at_us": 37123}
+    ],
+    "want": {
+      "raw_bytes": 8192, "wire_bytes": 3112, "compression_ms": 2, "saved_bytes": 5080,
+      "connect_ms": 3, "reused": false, "upload_ms": 4, "write_ok": true,
+      "first_byte_ms": 23, "first_event_ms": 37
+    }
+  },
+  {
+    "name": "zero and submillisecond",
+    "events": [
+      {"kind": "plan", "raw": 0, "wire": 0, "compression_us": 999},
+      {"kind": "get", "at_us": 0},
+      {"kind": "got", "at_us": 0, "reused": true},
+      {"kind": "write", "at_us": 999},
+      {"kind": "byte", "at_us": 999},
+      {"kind": "event", "at_us": 999}
+    ],
+    "want": {
+      "raw_bytes": 0, "wire_bytes": 0, "compression_ms": 0, "saved_bytes": 0,
+      "connect_ms": 0, "reused": true, "upload_ms": 0, "write_ok": true,
+      "first_byte_ms": 0, "first_event_ms": 0
+    }
+  },
+  {
+    "name": "planned only",
+    "events": [
+      {"kind": "plan", "raw": 2048, "wire": 50, "compression_us": 1000},
+      {"kind": "get", "at_us": 1500}
+    ],
+    "want": {"raw_bytes": 2048, "wire_bytes": 50, "compression_ms": 1}
+  },
+  {
+    "name": "write error after early response",
+    "events": [
+      {"kind": "plan", "raw": 5000, "wire": 250, "compression_us": 1320},
+      {"kind": "get", "at_us": 2000},
+      {"kind": "got", "at_us": 2230, "reused": true},
+      {"kind": "byte", "at_us": 3600},
+      {"kind": "write", "at_us": 5580, "failed": true}
+    ],
+    "want": {
+      "raw_bytes": 5000, "wire_bytes": 250, "compression_ms": 1, "saved_bytes": 0,
+      "connect_ms": 0, "reused": true, "upload_ms": 3, "write_ok": false,
+      "first_byte_ms": 3
+    }
+  },
+  {
+    "name": "first observations stick",
+    "events": [
+      {"kind": "byte", "at_us": 1000},
+      {"kind": "byte", "at_us": 4200},
+      {"kind": "event", "at_us": 9000},
+      {"kind": "event", "at_us": 21000}
+    ],
+    "want": {"first_byte_ms": 1, "first_event_ms": 9}
+  },
+  {
+    "name": "expansion and missing get",
+    "events": [
+      {"kind": "plan", "raw": 15, "wire": 32, "compression_us": 0},
+      {"kind": "got", "at_us": 3000},
+      {"kind": "write", "at_us": 4000}
+    ],
+    "want": {
+      "raw_bytes": 15, "wire_bytes": 32, "compression_ms": 0, "saved_bytes": 0,
+      "reused": false, "upload_ms": 1, "write_ok": true
+    }
+  },
+  {
+    "name": "missing plan and connection",
+    "events": [
+      {"kind": "write", "at_us": 7000},
+      {"kind": "byte", "at_us": 10000}
+    ],
+    "want": {"write_ok": true, "first_byte_ms": 10}
+  },
+  {
+    "name": "invalid size cannot create savings",
+    "events": [
+      {"kind": "plan", "raw": 1000, "wire": -1, "compression_us": -1},
+      {"kind": "write", "at_us": 1000}
+    ],
+    "want": {"raw_bytes": 1000, "write_ok": true}
+  },
+  {
+    "name": "clock ahead of observation",
+    "events": [
+      {"kind": "byte", "at_us": -3500},
+      {"kind": "event", "at_us": -1500}
+    ],
+    "want": {"first_byte_ms": 0, "first_event_ms": 0}
+  },
+  {
+    "name": "plan arrives after failed write",
+    "events": [
+      {"kind": "write", "at_us": 3000, "failed": true},
+      {"kind": "plan", "at_us": 3900, "raw": 2147483647, "wire": 1, "compression_us": 900}
+    ],
+    "want": {
+      "raw_bytes": 2147483647, "wire_bytes": 1, "compression_ms": 0,
+      "write_ok": false, "saved_bytes": 0
+    }
+  },
+  {
+    "name": "later failed write revokes credit",
+    "events": [
+      {"kind": "plan", "raw": 70, "wire": 20, "compression_us": 1000},
+      {"kind": "get", "at_us": 1200},
+      {"kind": "got", "at_us": 2300, "reused": true},
+      {"kind": "write", "at_us": 4300},
+      {"kind": "write", "at_us": 5500, "failed": true}
+    ],
+    "want": {
+      "raw_bytes": 70, "wire_bytes": 20, "compression_ms": 1, "saved_bytes": 0,
+      "connect_ms": 1, "reused": true, "upload_ms": 3, "write_ok": false
+    }
+  },
+  {
+    "name": "retry pending",
+    "events": [
+      {"kind": "plan", "raw": 500, "wire": 100, "compression_us": 0},
+      {"kind": "get", "at_us": 700},
+      {"kind": "got", "at_us": 1800, "reused": true},
+      {"kind": "write", "at_us": 3500},
+      {"kind": "get", "at_us": 8000}
+    ],
+    "want": {"raw_bytes": 500, "wire_bytes": 100, "compression_ms": 0}
+  },
+  {
+    "name": "retry recovered",
+    "events": [
+      {"kind": "plan", "raw": 32000, "wire": 902, "compression_us": 2100},
+      {"kind": "get", "at_us": 3000},
+      {"kind": "got", "at_us": 3200, "reused": true},
+      {"kind": "write", "at_us": 6400, "failed": true},
+      {"kind": "get", "at_us": 7200},
+      {"kind": "got", "at_us": 11400},
+      {"kind": "write", "at_us": 19400},
+      {"kind": "byte", "at_us": 52300},
+      {"kind": "event", "at_us": 60321}
+    ],
+    "want": {
+      "raw_bytes": 32000, "wire_bytes": 902, "compression_ms": 2, "saved_bytes": 31098,
+      "connect_ms": 4, "reused": false, "upload_ms": 8, "write_ok": true,
+      "first_byte_ms": 52, "first_event_ms": 60
+    }
+  }
+]

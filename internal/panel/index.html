@@ -1420,6 +1420,10 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
                 <span class="hint">需重启</span></label>
             </div>
             <div class="hr"></div>
+            <div class="switch"><span class="lb">聊天请求 gzip 压缩</span><input type="checkbox" name="chat_gzip"></div>
+            <div class="hint">仅在上游支持时开启。保留原有 CLI 压缩及大请求分流规则。</div>
+            <div class="grid2"><label class="fld"><span class="lb">最小正文（字节）</span><input name="gzip_min_bytes" type="number" min="1"></label>
+            <label class="fld"><span class="lb">最低节省比例（%）</span><input name="gzip_savings_pct" type="number" min="0" max="100"></label></div>
             <div class="switch"><span class="lb">出站请求指纹脱敏</span>
               <input type="checkbox" name="sanitize_blacklist_fingerprints"></div>
             <div class="switch"><span class="lb">会话粘性路由</span>

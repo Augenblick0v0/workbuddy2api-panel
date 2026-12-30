@@ -207,6 +207,9 @@ type Config struct {
 	} `json:"upstream"`
 
 	Features struct {
+		ChatGzip     bool `json:"chat_gzip"`
+		GzipMinBytes int  `json:"gzip_min_bytes"`
+		GzipSavings  int  `json:"gzip_savings_pct"`
 		// SanitizeBlacklistFingerprints 出站请求体黑名单指纹脱敏（默认 true；false 完全还原）。
 		SanitizeBlacklistFingerprints bool `json:"sanitize_blacklist_fingerprints"`
 	} `json:"features"`
@@ -339,6 +342,8 @@ func Default() *Config {
 	// Global.Enabled 缺省 true（纯 CN 行为不变：CN 账号恒判 cn，global base 不被使用）；
 	// ChatBase/BillingBase 缺省空（回落内置默认）。
 	c.Global.Enabled = true
+	c.Features.GzipMinBytes = 1024
+	c.Features.GzipSavings = 10
 	c.Features.SanitizeBlacklistFingerprints = true
 	c.Prompt.Mode = "passthrough" // 缺省 passthrough：透传客户端原始 system（对齐上游；custom 由用户显式选择）
 	c.Pool.MaxInFlight = 3
@@ -522,6 +527,9 @@ func applyEnv(c *Config) {
 }
 
 func (c *Config) normalize() error {
+	if c.Features.GzipMinBytes < 1 || c.Features.GzipSavings < 0 || c.Features.GzipSavings > 100 {
+		return fmt.Errorf("features: gzip_min_bytes must be positive and gzip_savings_pct within 0..100")
+	}
 	if c.Pool.ProxyLargeBodyKiB < 1 || c.Pool.ProxyLargeBodyKiB > (1<<63-1)/1024 {
 		return fmt.Errorf("pool.proxy_large_body_kib: expected a positive KiB threshold within int64 byte range")
 	}

@@ -974,7 +974,7 @@ function renderRequestTable() {
       '<td>' + esc(e && e.account || '—') + '</td>' +
       '<td>' + (ip ? '<span class="clip ip" title="' + esc(ip) + '">' + esc(ip) + '</span>' : '<span class="muted">—</span>') + '</td>' +
       '<td>' + (ua ? '<span class="clip" title="' + esc(ua) + '">' + esc(ua) + '</span>' : '<span class="muted">—</span>') + '</td>' +
-      '<td class="num">' + fmtMs(e && e.duration_ms) + '</td>' +
+      '<td class="num">' + fmtMs(e && e.duration_ms) + (e && e.transfers && e.transfers.length ? '<details><summary>传输明细</summary><div style="white-space:normal;min-width:12em;max-width:22em;text-align:left">' + esc(transferText(e)) + '</div></details>' : '') + '</td>' +
       '<td class="num">' + reqTokenCell(e) + '</td>' +
       '<td class="num">' + reqCreditCell(e) + '</td>' +
       '<td>' + (rid ? '<span class="clip rid" title="' + esc(rid) + '">' + esc(rid) + '</span>' : '<span class="muted">—</span>') + '</td>' +
@@ -1028,11 +1028,27 @@ function requestLogText(e) {
     e && e.client_ip || '—',
     e && e.user_agent || '—',
     fmtMs(e && e.duration_ms),
+    transferText(e),
     fmtTok(token) + ' tok',
     credit,
     cacheRateText(e && e.cache_hit_tokens, e && e.cache_miss_tokens) === '—' ? '' : '命中 ' + cacheRateText(e && e.cache_hit_tokens, e && e.cache_miss_tokens),
     e && e.request_id || '—',
   ].filter(Boolean).join(' | ');
+}
+
+function transferText(e) {
+  if (!e || !Array.isArray(e.transfers) || !e.transfers.length) return '';
+  const ms = v => v == null ? '—' : v + ' ms';
+  let sent = 0, saved = 0, complete = 0;
+  const parts = e.transfers.map((a, i) => {
+    const ok = a.write_ok === true && a.wire_bytes != null;
+    if (ok) { sent += a.wire_bytes; saved += a.saved_bytes || 0; complete++; }
+    const gain = ok && a.raw_bytes > 0 ? ' (节省 ' + (100 * (a.saved_bytes || 0) / a.raw_bytes).toFixed(1) + '%)' : '';
+    return '#' + (i+1) + ' 调度 ' + ms(a.schedule_ms) + ' · 连接 ' + (a.reused ? '复用' : ms(a.connect_ms)) +
+      ' · 压缩 ' + ms(a.compression_ms) + ' · 上传 ' + ms(a.upload_ms) + ' · 首字节 ' + ms(a.first_byte_ms) +
+      ' · 首事件 ' + ms(a.first_event_ms) + ' · 总计 ' + ms(a.elapsed_ms) + ' · 正文 ' + (a.raw_bytes ?? '—') + ' → ' + (ok ? a.wire_bytes : '未知') + ' B' + gain;
+  });
+  return ['入口 ' + (e.input_bytes ?? '—') + ' B', ...parts, complete ? '完整上传合计 ' + sent + ' B，节省 ' + saved + ' B' : '上传量未知'].join(' | ');
 }
 
 /* 缓存命中率纯文本（issue #92）：requestLogText 与积分表/kpi 卡共用。
@@ -1083,6 +1099,7 @@ const CFG_MAP = {
   timeout_seconds: ['upstream', 'timeout_seconds'], header_timeout_seconds: ['upstream', 'header_timeout_seconds'],
   idle_timeout_seconds: ['upstream', 'idle_timeout_seconds'], user_agent: ['upstream', 'user_agent'],
   prompt_mode: ['prompt', 'mode'], prompt_file: ['prompt', 'file'],
+  chat_gzip: ['features', 'chat_gzip'], gzip_min_bytes: ['features', 'gzip_min_bytes'], gzip_savings_pct: ['features', 'gzip_savings_pct'],
   sanitize_blacklist_fingerprints: ['features', 'sanitize_blacklist_fingerprints'],
   session_sticky_enabled: ['session_sticky', 'enabled'],
   request_client_info: ['logging', 'request_client_info'],
