@@ -38,6 +38,16 @@
 
 > ⚠️ **本项目仅限自用账号（签到 / 保活 / 个人工具接入），不支持同时也是禁止批量小号分发额度、二次打包或收费售卖。** 详见 [使用声明（必读）](#使用声明必读)。
 
+## v1.16.0 请求传输、账号维护与签到回执
+
+- **聊天请求**在同一请求的重试中复用转换结果。面板按尝试展示调度、连接、上传、等待、首字节、首个有效事件、流传输和正文大小。上传中断时，未确认的字节不计入节省量。
+- **账号管理**显示登录过期、需重新授权、余额不足、模型限流、网络异常及并发占用。面板和命令行共用登录阶段处理。同一账号、凭据与出口的并发刷新可合并，旧授权或旧余额不会覆盖新结果。
+- **自动保活**默认在到期前 24 小时内按需刷新。`schedule.refresh_within_hours` 设为 `0` 可恢复每轮刷新。`schedule.maintenance_window` 留空表示全天，支持 `22:00-06:00` 等跨午夜时段，使用服务端本地时间。手动保活和聊天所需的刷新不受此窗口限制。
+- **签到**区分本次成功、今日已签、待确认、活动结束、不支持与失败。只按明确回执计算新增积分，区分零和未知。服务端先保存提交意图，回执不明时只读复查，间隔为 1、4、16 分钟，跨日停止。每个账号保留最近 50 条操作记录。独立签到命令只在本次运行内去重。
+- **可选功能**默认关闭。`features.chat_gzip` 开启后，非 CLI 聊天正文默认至少 1024 字节且节省至少 10% 才压缩，可用 `gzip_min_bytes` 和 `gzip_savings_pct` 调整。原 CLI 压缩行为不变。`schedule.global_checkin` 开启后，国际账号仍需确认活动开放且今日未签才会自动提交。
+
+旧配置可直接加载。新增压缩与国际签到使用模拟上游验证，尚未用真实账号确认兼容性。升级前请备份配置、账号和状态目录。
+
 ## v1.15.9 流式错误与模型繁忙处理
 
 - 当任一选项返回 `finish_reason=error` 时，面板将请求记为失败。已经开始的流保留 HTTP 状态及已发正文和工具片段，在 `[DONE]` 前补充明确的错误事件，不重放请求。非流式聚合遇到此类错误返回 502。
@@ -287,7 +297,7 @@ mkdir -p auths data && cp config.example.json config.json
 docker run -d --name workbuddy2api \
   -p 7863:7863 -e TZ=Asia/Shanghai \
   -v ./auths:/app/auths -v ./data:/app/data -v ./config.json:/app/config.json \
-  ghcr.io/linguo2625469/workbuddy2api-panel:latest
+  ghcr.io/augenblick0v0/workbuddy2api-panel:latest
 
 # 3. 健康检查（无可用账号时返回 503）
 curl -s http://localhost:7863/healthz
@@ -869,9 +879,9 @@ python3 scripts/probe_max_tokens.py   --base http://127.0.0.1:7863/v1 --key sk-x
 
 ### 3. 发布来源与合规边界
 
-- **无预编译 release**：仓库无 Release / tag，产物 = 源码自构建（Dockerfile 多阶段在本地构建时完成）
+- [GitHub Releases](https://github.com/Augenblick0v0/workbuddy2api-panel/releases) 提供 Windows、Linux、macOS 共五个平台的预编译包。也可从源码自行构建。
 - 登录 / 签到 / 积分工具：`./login.sh` / `./signin.sh` / `./credit.sh`
-- **无产物校验和**：`go.sum` 仅约束 Go 模块依赖；Docker 镜像由本地 `docker compose build` 生成，未引用第三方镜像
+- 各版本随附 `checksums.txt`，可用 SHA-256 核对下载包。`go.sum` 用于校验 Go 模块依赖。
 - 上游 CodeBuddy 属腾讯系商业产品，本项目是其**非官方 OpenAI 兼容网关**；使用其账号做 API 网关涉及目标平台服务条款与账号风险，作者不对账号封禁、条款违约或使用结果负责
 
 ### 4. 授权使用边界
